@@ -50,6 +50,7 @@ class RollingJMResult:
     last_model: Any = None
     tuning: Optional[pd.DataFrame] = None           # (--dynamic) 재추정 × 후보별 검증 성과
     tuning_mamba_log: Optional[pd.DataFrame] = None  # (--dynamic, mamba) 검증용 Mamba 학습 기록
+    tuning_valid_regimes: Optional[pd.DataFrame] = None  # (--dynamic) 고른 후보의 검증 구간 국면 · 상태 확률
 
     @property
     def bear_state(self) -> int:

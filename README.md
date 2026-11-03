@@ -53,6 +53,8 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --mam
 python run_pipeline.py data.csv --dynamic --dynamic-jump-penalty 10,30,50,100   # 직전 6개월 검증으로 jump penalty 선택
 python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty 10,30,50,100 \
     --dynamic-lr 1e-4,5e-4,1e-3                                       # jump penalty · learning rate 동시 선택
+python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --separate \
+    --separate-weights 0 0.25 0.5 0.75 1 --dynamic --dynamic-lr 1e-4,5e-4,1e-3   # 섞는 비중도 재추정마다 선택
 ```
 
 `--encoder`는 Jump Model 앞에 붙는 단계일 뿐이라, 아래 데이터·피처·모델·재추정·백테스트 옵션은 `--encoder none`과 `mamba`에서 똑같이 동작합니다.
@@ -101,6 +103,7 @@ python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty
   - 검증용 학습창이 `--min-train` 행보다 짧거나 검증 구간이 20거래일보다 짧은 재추정은 건너뛰므로, 첫 테스트 구간이 일반 실행보다 늦게 시작합니다(기본 설정이면 약 반기). 일반 실행과 같은 구간을 비교하려면 둘 다 `--oos-start`를 주세요.
   - 비용: 재추정마다 Mamba 학습 `lr 후보 수 + 1`번, Jump Model 적합 `lr 후보 수 × jump penalty 후보 수 + 1`번.
   - 여러 시드면 시드마다, `--separate`면 타깃마다(그 타깃 단독 전략의 검증 성과로) 따로 고릅니다. `--separate-jump-penalty`와 함께 쓰면 그 타깃의 jump penalty는 고정하고 lr만 고르며, `--dynamic-jump-penalty`와는 함께 쓸 수 없습니다. `--inference`와 함께 쓰면 최근 반기 직전 6개월로 골라 현재 반기만 추론합니다.
+  - `--separate`에서 `--separate-weights` 비중이 2개 이상이면 **섞는 비중도** 재추정마다 고릅니다(`blend_dynamic/`). 각 타깃은 고른 후보의 검증 구간 상태 확률(`target_<타깃>/dynamic_valid_regimes.csv`, 검증 구간 시작 전 데이터로만 학습한 모델의 온라인 추론)을 남기고, 재추정 d마다 비중 후보마다 이 확률을 테스트 구간과 같은 방식(타깃 비중을 시드 수로 나눔, `--ensemble-bear-vote`)으로 섞어 검증 구간에서 백테스트한 뒤 `--dynamic-metric`이 가장 큰 비중(같으면 `--separate-weights` 앞쪽)으로 테스트 구간을 섞습니다. 타깃 단독을 후보에 넣으려면 `0`·`1`도 주세요. 비중만 고를 때(`--dynamic-jump-penalty`·`--dynamic-lr` 없음)는 타깃마다 후보 하나로 검증 구간 국면만 만듭니다(재추정마다 Mamba 학습 1번 추가). 고정 비중 결과(`blend_<이름>/`)도 그대로 저장되어 `separate_performance.csv`에서 `dynamic` 행과 비교할 수 있고(`dynamic` 행의 `w_<타깃>`은 시기마다 달라 비움), `separate_current_state.csv`·`blend_dynamic/current_state.json`의 비중은 마지막 재추정에서 고른 값입니다.
 - `--center-distance`: `regimes.csv`(`--inference`면 `inference_regimes.csv`)에 날짜별 상태 중심점과의 유클리드 거리 `dist_0..`를 추가합니다. 거리는 모델이 손실을 재는 공간(학습창 기준 클리핑·표준화, `sjm`이면 피처 가중치를 곱한 공간, `--encoder mamba`면 hidden 벡터)에서 그 반기를 맡은 재추정 모델의 중심점으로 계산합니다. Jump Model의 손실은 `0.5 × dist²`이며, jump penalty 때문에 국면이 항상 가장 가까운 중심점과 일치하지는 않습니다. 개별 모델의 값이라 여러 시드 실행에서는 `seed_<s>/`에만 들어가고 앙상블 표에는 없습니다.
 - 여러 시드 (`--n-seeds`/`--seeds`가 2개 이상): 시드는 Jump Model 초기값(`--n-init`)과 Mamba 가중치 초기화·배치 순서를 바꿉니다.
   - `individual`: 시드마다 전체 파이프라인을 `seed_<s>/`에 저장하고, 전략 성과의 평균·표준편차·최소·최대를 `seed_performance.csv`로 정리합니다.
@@ -122,7 +125,8 @@ python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty
 | `regime_episodes.csv`, `similar_episodes.csv`, `length_scenarios.csv` | 에피소드, 유사 국면, 종료 시나리오 |
 | `hmm_regimes.csv`, `model_comparison.csv` | (--hmm) HMM 비교 |
 | `mamba_train_log.csv` | (--encoder mamba) 재추정별 epoch, train/valid loss (출력이 여러 개면 `valid_loss_h<h>` 또는 `valid_loss_<타깃>_h<h>`, `--dynamic`이면 고른 `mamba_lr`) |
-| `dynamic_tuning.csv`, `dynamic_mamba_train_log.csv`, `dynamic_params.png` | (--dynamic) 재추정 × 후보(`mamba_lr`, `jump_penalty`)별 검증 구간(`valid_start`~`valid_end`) 성과 `score`(= `--dynamic-metric`)·Sharpe·CAGR·MDD 등과 고른 후보 `selected`, 검증용 Mamba 학습 기록, 고른 값 추이 그림. 고른 값은 `refit_params.csv`의 `jump_penalty`·`mamba_lr` 열과 `current_state.json`에도 남습니다 |
+| `dynamic_tuning.csv`, `dynamic_mamba_train_log.csv`, `dynamic_valid_regimes.csv`, `dynamic_params.png` | (--dynamic) 재추정 × 후보(`mamba_lr`, `jump_penalty`)별 검증 구간(`valid_start`~`valid_end`) 성과 `score`(= `--dynamic-metric`)·Sharpe·CAGR·MDD 등과 고른 후보 `selected`, 검증용 Mamba 학습 기록, 고른 후보의 검증 구간 국면·상태 확률, 고른 값 추이 그림. 고른 값은 `refit_params.csv`의 `jump_penalty`·`mamba_lr` 열과 `current_state.json`에도 남습니다 |
+| `blend_dynamic/` | (--dynamic --separate, 비중 2개 이상) 재추정마다 고른 비중으로 섞은 결과: `regimes.csv`(그 날 쓴 비중 `w_<타깃>`), `dynamic_tuning.csv`(재추정 × 비중 후보별 검증 성과, `selected`), `dynamic_weights.png`, 전략·성과 파일 |
 | `current_state.json`, `run_config.json`, `*.png` | 현재 국면, 실행 설정, 그림 |
 | `seed_<s>/`, `seed_performance.csv`, `seed_current_state.csv` | (여러 시드 · individual) 시드별 결과, 시드별 성과와 평균·표준편차, 시드별 현재 국면 |
 | `target_<타깃>/`, `blend_<이름>/`, `separate_performance.csv`, `separate_current_state.csv`, `separate_cumret.png` | (--separate) 타깃별 실행 결과, 비중별 섞은 결과(`regimes.csv`에 섞은 확률 `prob_k`, 타깃별 확률 `prob_k_<타깃>`, 모델별 국면 `regime_<타깃>[_seed<s>]`, `agreement`, `bear_vote`), 타깃 단독 · 비중별 성과 비교표와 현재 국면 |

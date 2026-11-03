@@ -87,6 +87,8 @@ class PipelineConfig:
     dynamic_lr: Tuple[float, ...] = ()            # (mamba) learning rate 후보 (없으면 mamba_lr 고정)
     dynamic_valid_months: int = 6                 # 검증 구간 길이 (개월)
     dynamic_metric: str = "sharpe"                # 검증 구간에서 최대화할 지표 (DYNAMIC_METRICS)
+    # (내부) --dynamic --separate 의 타깃 실행으로 섞는 비중을 고를 검증 구간 국면이 필요함: 후보가 1개여도 검증한다
+    dynamic_blend_target: bool = False
 
     # 롤링 재추정
     train_window: int = 3000
@@ -156,6 +158,11 @@ class PipelineConfig:
     def dynamic_lr_grid(self) -> Tuple[float, ...]:
         """--dynamic 의 Mamba learning rate 후보 (없으면 mamba_lr 하나)."""
         return tuple(float(v) for v in self.dynamic_lr) or (float(self.mamba_lr),)
+
+    @property
+    def dynamic_blend(self) -> bool:
+        """--dynamic --separate 에서 섞는 비중 후보(separate_blends)가 2개 이상이면 비중도 검증 구간으로 고른다."""
+        return self.dynamic and self.separate and len(self.separate_blends) > 1
 
     @property
     def cost_buy(self) -> float:
@@ -268,13 +275,17 @@ class PipelineConfig:
                 raise ValueError(f"--dynamic-lr 후보는 0 보다 커야 합니다 (got {list(lr)})")
             if len(set(jp)) != len(jp) or len(set(lr)) != len(lr):
                 raise ValueError("--dynamic-jump-penalty / --dynamic-lr 에 중복된 후보가 있습니다")
-            if len(self.dynamic_jp_grid) < 2 and len(self.dynamic_lr_grid) < 2:
-                raise ValueError("--dynamic 에는 --dynamic-jump-penalty 나 --dynamic-lr (--encoder mamba) 후보가 "
-                                 "2개 이상 필요합니다 (예: --dynamic-jump-penalty 10,30,50,100 --dynamic-lr 1e-4,5e-4,1e-3)")
+            if (len(self.dynamic_jp_grid) < 2 and len(self.dynamic_lr_grid) < 2 and not self.dynamic_blend
+                    and not self.dynamic_blend_target):
+                raise ValueError("--dynamic 에는 --dynamic-jump-penalty 나 --dynamic-lr (--encoder mamba) 후보, 또는 "
+                                 "--separate 의 --separate-weights 비중이 2개 이상 필요합니다 "
+                                 "(예: --dynamic-jump-penalty 10,30,50,100 --dynamic-lr 1e-4,5e-4,1e-3)")
+            if self.dynamic_blend_target and self.separate:
+                raise ValueError("dynamic_blend_target 은 --separate 의 타깃 실행 설정입니다")
             if jp and self.separate_jump_penalty:
                 raise ValueError("--separate-jump-penalty 와 --dynamic-jump-penalty 는 함께 쓸 수 없습니다 (타깃별 jump "
                                  "penalty 를 고정하려면 --separate-jump-penalty, 검증으로 고르려면 --dynamic-jump-penalty)")
-        elif self.dynamic_jump_penalty or self.dynamic_lr:
+        elif self.dynamic_jump_penalty or self.dynamic_lr or self.dynamic_blend_target:
             raise ValueError("--dynamic-jump-penalty / --dynamic-lr 는 --dynamic 에서만 쓸 수 있습니다")
         if self.n_seeds < 1:
             raise ValueError("--n-seeds 는 1 이상이어야 합니다")

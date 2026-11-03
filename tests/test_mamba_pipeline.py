@@ -740,3 +740,58 @@ def test_cli_mamba_separate_dynamic(cpu_mamba, asset_csv, tmp_path):
     assert (out / "separate_performance.csv").exists()
     assert run_pipeline.main([asset_csv, "--out", str(tmp_path / "bad"), *SEP_ARGS, "--dynamic",
                               "--dynamic-jump-penalty", "5,50", "--separate-jump-penalty", "mdd=0"]) == 1
+
+
+BLEND_ARGS = [*SEP_ARGS, "--dynamic", "--separate-weights", "1", "0.5", "0"]
+
+
+def test_cli_mamba_separate_dynamic_blend(cpu_mamba, asset_csv, tmp_path):
+    """--dynamic --separate: 재추정마다 직전 검증 구간에서 섞는 비중을 골라 blend_dynamic/ 에 저장한다."""
+    out = tmp_path / "dynblend"
+    assert run_pipeline.main([asset_csv, "--out", str(out), *BLEND_ARGS]) == 0
+    for t in ("return", "mdd"):  # 비중만 고르면 타깃은 후보 하나(고정 jump penalty · lr)로 검증 구간 국면만 만든다
+        tun = pd.read_csv(out / f"target_{t}" / "dynamic_tuning.csv")
+        assert len(tun) == tun["refit_date"].nunique() and tun["selected"].all()
+        vr = pd.read_csv(out / f"target_{t}" / "dynamic_valid_regimes.csv", parse_dates=["date", "refit_date"])
+        assert (vr["date"] < vr["refit_date"]).all()
+    tun = pd.read_csv(out / "blend_dynamic" / "dynamic_tuning.csv", parse_dates=["refit_date"])
+    assert len(tun) == 3 * tun["refit_date"].nunique() and (tun.groupby("refit_date")["selected"].sum() == 1).all()
+    sel = tun[tun["selected"]].set_index("refit_date")
+
+    reg = pd.read_csv(out / "blend_dynamic" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+    ret = pd.read_csv(out / "target_return" / "regimes.csv", index_col=0, parse_dates=True)
+    mdd = pd.read_csv(out / "target_mdd" / "regimes.csv", index_col=0, parse_dates=True)
+    w = sel.loc[reg["refit_date"], ["w_return", "w_mdd"]].to_numpy()  # 테스트 구간마다 그 재추정에서 고른 비중
+    np.testing.assert_allclose(reg[["w_return", "w_mdd"]], w)
+    np.testing.assert_allclose(reg["prob_1"], w[:, 0] * ret.loc[reg.index, "prob_1"]
+                               + w[:, 1] * mdd.loc[reg.index, "prob_1"])
+    assert reg.index[0] == ret.index[0]  # 비중 선택 때문에 늦게 시작하지 않는다
+
+    table = pd.read_csv(out / "separate_performance.csv", index_col=0)
+    assert list(table.index[:4]) == ["return", "mdd", "return0.5_mdd0.5", "dynamic"]
+    assert table.loc["dynamic", ["w_return", "w_mdd"]].isna().all()  # 시기마다 다름
+    states = pd.read_csv(out / "separate_current_state.csv", index_col=0)
+    np.testing.assert_allclose(states.loc["dynamic", ["w_return", "w_mdd"]].astype(float),
+                               sel[["w_return", "w_mdd"]].iloc[-1])
+    with open(out / "blend_dynamic" / "current_state.json", encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["weights"] == dict(zip(["return", "mdd"], sel[["w_return", "w_mdd"]].iloc[-1]))
+    assert state["valid_metric"] == "sharpe" and (out / "blend_dynamic" / "performance.csv").exists()
+    # 비중 후보가 하나(기본 균등)면 jump penalty · lr 후보가 있어야 한다
+    assert run_pipeline.main([asset_csv, "--out", str(tmp_path / "bad"), *SEP_ARGS, "--dynamic"]) == 1
+
+
+def test_cli_mamba_separate_dynamic_blend_multi_seed_inference(cpu_mamba, asset_csv, tmp_path):
+    """여러 시드면 시드별 검증 구간 확률을 테스트 구간과 같은 방식(타깃 비중 / 시드 수)으로 섞어 고른다."""
+    out = tmp_path / "dbinf"
+    assert run_pipeline.main([asset_csv, "--out", str(out), *BLEND_ARGS, "--n-seeds", "2", "--seed-mode", "ensemble",
+                              "--dynamic-lr", "1e-3,3e-2", "--inference"]) == 0
+    tun = pd.read_csv(out / "blend_dynamic" / "inference_dynamic_tuning.csv")
+    assert len(tun) == 3 and tun["refit_date"].nunique() == 1 and tun["selected"].sum() == 1
+    vr = pd.read_csv(out / "target_mdd" / "ensemble" / "inference_dynamic_valid_regimes.csv")
+    assert sorted(vr["seed"].unique()) == [0, 1]
+    reg = pd.read_csv(out / "blend_dynamic" / "inference_regimes.csv", index_col=0)
+    assert {"regime_return_seed0", "regime_mdd_seed1", "w_return", "w_mdd"} <= set(reg.columns)
+    assert list(pd.read_csv(out / "separate_current_state.csv")["name"]) == ["return", "mdd", "return0.5_mdd0.5",
+                                                                             "dynamic"]
+    assert not (out / "separate_performance.csv").exists()

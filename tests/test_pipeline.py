@@ -21,7 +21,8 @@ from regime_jm.backtest import (delay_robustness_table, max_drawdown, performanc
                                 performance_table, regime_to_weight, run_0_1_strategy, trade_legs)
 from regime_jm.data_io import (align_to_index, load_market_data, parse_extra_spec, prepare_inputs,  # noqa: E402
                                resolve_signal_return, rf_to_daily)
-from regime_jm.dynamic import DynamicTuner  # noqa: E402
+from regime_jm import plotting  # noqa: E402
+from regime_jm.dynamic import DynamicTuner, score_regimes  # noqa: E402
 from regime_jm.features import apply_transform, build_features, expand_feature_names, feature_meta  # noqa: E402
 from regime_jm.hmm_benchmark import forward_filter, run_rolling_hmm, trailing_median  # noqa: E402
 from regime_jm.regime_episodes import (compare_episode_paths, episode_metrics, extract_episodes,  # noqa: E402
@@ -890,3 +891,56 @@ def test_cli_dynamic(files, tmp_path):
     for bad in (["--dynamic"], ["--dynamic-jump-penalty", "5,50"], ["--dynamic", "--dynamic-lr", "1e-4,1e-3"],
                 ["--dynamic", "--dynamic-jump-penalty", "5,50", "--dynamic-valid-months", "60"]):  # 검증 데이터 부족
         assert run_pipeline.main([*base, "--out", str(tmp_path / "bad"), *bad]) == 1, bad
+
+
+def test_dynamic_blend_config():
+    sep = PipelineConfig(input="d.csv", encoder="mamba", mamba_targets=("return", "mdd"), separate=True, dynamic=True)
+    with pytest.raises(ValueError, match="2개 이상"):
+        sep.validate()  # 균등 비중 하나뿐이고 jump penalty · lr 후보도 없음
+    two = dataclasses.replace(sep, separate_weights=((0.3,), (0.7,))).validate()
+    assert two.dynamic_blend
+    child = run_pipeline._target_cfg(two, 0, "x")
+    assert child.dynamic and child.dynamic_blend_target and not child.dynamic_blend
+    child.validate()  # 타깃 실행은 후보가 1개여도 검증 구간 국면을 만든다
+    lr_only = dataclasses.replace(sep, dynamic_lr=(1e-4, 1e-3)).validate()  # 비중 후보 1개면 비중은 고정
+    assert not lr_only.dynamic_blend and not run_pipeline._target_cfg(lr_only, 0, "x").dynamic_blend_target
+    assert not dataclasses.replace(two, dynamic=False).validate().dynamic_blend  # --dynamic 없으면 고정 비중만
+    with pytest.raises(ValueError, match="dynamic"):
+        PipelineConfig(input="d.csv", dynamic_blend_target=True).validate()
+
+
+def test_dynamic_blend_picks_weights_on_validation(tmp_path):
+    """재추정마다 직전 검증 구간에서 타깃별 검증 확률을 비중 후보마다 섞어 백테스트하고, 가장 좋은 비중으로
+    테스트 구간을 섞는다."""
+    idx = pd.bdate_range("2020-01-01", "2021-12-31")
+    ret = pd.Series(np.random.default_rng(0).choice([0.01, -0.02], len(idx)), index=idx)
+    data = pd.DataFrame({"asset_ret": ret, "rf_ret": 0.0}, index=idx)
+    d1, d2 = pd.Timestamp("2021-01-01"), pd.Timestamp("2021-07-01")
+    perfect = (ret.shift(-1) < 0).astype(int)  # 다음 날 손실이면 bear: delay 1 에서 손실만 피한다
+
+    def frame(prob_bear, index, refit):
+        p = pd.Series(prob_bear, index=index, dtype=float)
+        return pd.DataFrame({"regime": (p > 0.5).astype(int), "prob_0": 1 - p, "prob_1": p, "refit_date": refit})
+
+    test = idx[idx >= d1]
+    refit = np.where(test < d2, d1, d2)
+    members = {"a": frame(0.2, test, refit), "b": frame(0.9, test, refit)}  # 섞은 prob_1 로 고른 비중을 알 수 있다
+    v1, v2 = idx[(idx >= "2020-07-01") & (idx < d1)], idx[(idx >= d1) & (idx < d2)]
+    valid = {"a": pd.concat([frame(perfect[v1], v1, d1), frame(1 - perfect[v2], v2, d2)]),  # 첫 검증에서만 a 가 맞음
+             "b": pd.concat([frame(1 - perfect[v1], v1, d1), frame(perfect[v2], v2, d2)])}
+    cfg = PipelineConfig(input="d.csv", encoder="mamba", mamba_targets=("return", "mdd"), separate=True, dynamic=True,
+                         separate_weights=((1.0, 0.0), (0.5, 0.5), (0.0, 1.0))).validate()
+    reg, tun = run_pipeline.dynamic_blend(cfg, members, valid, {"a": 0, "b": 1}, data, ["return", "mdd"])
+
+    assert len(tun) == 6 and list(tun["valid_start"].unique()) == [v1[0], v2[0]]
+    sel = tun[tun["selected"]].set_index("refit_date")
+    assert list(sel["w_return"]) == [1.0, 0.0] and list(sel["w_mdd"]) == [0.0, 1.0]
+    assert sel.loc[d1, "score"] == pytest.approx(score_regimes(cfg, data, perfect[v1])[0])
+    # 0.5/0.5 는 확률이 0.5 로 같아 늘 bull (= 그 구간 Buy & Hold)
+    half = tun[(tun["refit_date"] == d1) & (tun["w_return"] == 0.5)].iloc[0]
+    assert half["score"] == pytest.approx(score_regimes(cfg, data, pd.Series(0, index=v1))[0])
+    np.testing.assert_allclose(reg["prob_1"], np.where(reg.index < d2, 0.2, 0.9))
+    np.testing.assert_allclose(reg["w_return"], np.where(reg.index < d2, 1.0, 0.0))
+    assert reg.index.equals(test) and list(reg.columns[:6]) == ["regime", "label", "prob_0", "prob_1", "refit_date",
+                                                                "w_return"]
+    assert os.path.exists(plotting.plot_dynamic_blend(tun, ["return", "mdd"], "sharpe", str(tmp_path / "w.png")))

@@ -288,9 +288,15 @@ def plot_dynamic_params(tuning: pd.DataFrame, metric: str, path: str) -> str:
         ax.set_yticks(cands, [f"{v:g}" for v in cands])
         ax.minorticks_off()
         ax.set_title(title)
+    _validation_score_panel(axes[-1], tuning, sel, metric)
+    return _save(fig, path)
+
+
+def _validation_score_panel(ax, tuning: pd.DataFrame, sel: pd.DataFrame, metric: str) -> None:
+    """재추정마다 고른 후보의 검증 지표와 후보 전체 범위."""
+    dates = pd.to_datetime(sel["refit_date"])
     rng = tuning.groupby("refit_date")["score"].agg(["min", "max"])
     rng.index = pd.to_datetime(rng.index)
-    ax = axes[-1]
     ax.fill_between(rng.index, rng["min"], rng["max"], step="post", color=MUTED, alpha=0.2, lw=0,
                     label="Candidate range")
     ax.step(dates, sel["score"], where="post", color=SERIES[0], lw=LW, label="Selected")
@@ -298,4 +304,20 @@ def plot_dynamic_params(tuning: pd.DataFrame, metric: str, path: str) -> str:
     ax.axhline(0, color=AXIS, lw=0.8)
     ax.set_title(f"Validation {metric} (previous window, before each refit)")
     ax.legend(loc="upper left", ncol=2)
+
+
+def plot_dynamic_blend(tuning: pd.DataFrame, targets, metric: str, path: str) -> str:
+    """(--dynamic --separate) 재추정마다 고른 타깃별 섞는 비중과 검증 지표 (고른 비중 vs 후보 범위)."""
+    sel = tuning[tuning["selected"].astype(bool)].sort_values("refit_date")
+    dates = pd.to_datetime(sel["refit_date"])
+    fig, axes = plt.subplots(2, 1, figsize=(11, 5.2), sharex=True)
+    ax = axes[0]
+    for i, t in enumerate(targets):
+        ax.step(dates, sel[f"w_{t}"], where="post", color=SERIES[i % len(SERIES)], lw=LW, label=t)
+        ax.plot(dates, sel[f"w_{t}"], "o", color=SERIES[i % len(SERIES)], ms=3.5, mec=SURFACE, mew=1)
+    ax.set_ylim(-0.03, 1.03)
+    _pct_axis(ax)
+    ax.set_title("Selected blend weight by target")
+    ax.legend(loc="upper left", ncol=len(targets))
+    _validation_score_panel(axes[1], tuning, sel, metric)
     return _save(fig, path)

@@ -36,6 +36,8 @@
     python run_pipeline.py data.csv --dynamic --dynamic-jump-penalty 10,30,50,100
     python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty 10,30,50,100 \
         --dynamic-lr 1e-4,5e-4,1e-3 --dynamic-valid-months 6 --dynamic-metric sharpe
+    python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --separate \
+        --separate-weights 0 0.25 0.5 0.75 1 --dynamic --dynamic-lr 1e-4,5e-4,1e-3
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ import multiprocessing
 import os
 import sys
 from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -59,7 +61,7 @@ from regime_jm.backtest import delay_robustness_table, performance_table, regime
 from regime_jm.config import DYNAMIC_METRICS, SEED_MODES, PipelineConfig
 from regime_jm.data_io import (RF_UNITS, align_to_index, load_series, parse_extra_spec, prepare_inputs,
                                resolve_signal_return)
-from regime_jm.dynamic import DynamicTuner
+from regime_jm.dynamic import DynamicTuner, metric_columns, score_regimes
 from regime_jm.features import FEATURE_SETS, apply_transform, build_features, expand_feature_names
 from regime_jm.hmm_benchmark import run_rolling_hmm
 from regime_jm.regime_episodes import (compare_episode_paths, episode_metrics, episode_paths, extract_episodes,
@@ -155,6 +157,7 @@ def _fit_rolling(cfg: PipelineConfig, X: pd.DataFrame, signal: pd.Series, start=
                          random_state=cfg.seed, encoder=encoder, center_distance=cfg.center_distance, tuner=tuner)
     if tuner is not None:
         res.tuning, res.tuning_mamba_log = tuner.history_frame(), tuner.mamba_log_frame()
+        res.tuning_valid_regimes = tuner.valid_regimes_frame()
     return res
 
 
@@ -294,6 +297,7 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
     _save(encoder.history_frame() if encoder else None, out, "mamba_train_log.csv", index=False)
     _save(res.tuning, out, "dynamic_tuning.csv", index=False)
     _save(res.tuning_mamba_log, out, "dynamic_mamba_train_log.csv", index=False)
+    _save(res.tuning_valid_regimes, out, "dynamic_valid_regimes.csv")
     current = _current_state(reg, res.n_states)
     current.update(_dynamic_state(cfg, res))
     _write_json(current, out, "current_state.json")
@@ -322,7 +326,7 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
         "delay_robustness": delay_table, "hmm_regimes": hmm_regimes, "model_comparison": comparison,
         "weight_groups": groups, "episodes": episodes, "similar_episodes": similar,
         "episode_path_rmse": path_cmp, "length_scenarios": scenarios, "current_state": current,
-        "dynamic_tuning": res.tuning,
+        "dynamic_tuning": res.tuning, "dynamic_valid_regimes": res.tuning_valid_regimes,
     }
 
 
@@ -375,6 +379,7 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
     _save(encoder.history_frame() if encoder else None, out, "inference_mamba_train_log.csv", index=False)
     _save(res.tuning, out, "inference_dynamic_tuning.csv", index=False)
     _save(res.tuning_mamba_log, out, "inference_dynamic_mamba_train_log.csv", index=False)
+    _save(res.tuning_valid_regimes, out, "inference_dynamic_valid_regimes.csv")
     weights_now = None
     if res.feat_weights is not None:
         _save(res.feat_weights, out, "inference_feat_weights.csv")
@@ -386,7 +391,8 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
 
     logger.info("current regime: %s", current)
     return {"config": cfg, "data": data, "features": X, "result": res, "regimes": reg, "params": params,
-            "current_state": current, "weight_groups": weights_now, "dynamic_tuning": res.tuning}
+            "current_state": current, "weight_groups": weights_now, "dynamic_tuning": res.tuning,
+            "dynamic_valid_regimes": res.tuning_valid_regimes}
 
 
 # ---------------------------------------------------------------------------
@@ -412,12 +418,13 @@ def _individual_job(scfg: PipelineConfig) -> Dict[str, Any]:
 
 def _ensemble_job(scfg: PipelineConfig, X: pd.DataFrame, signal: pd.Series, start,
                   context: Optional[pd.DataFrame] = None, data: Optional[pd.DataFrame] = None):
-    """앙상블용 시드 하나: (국면표, Mamba 학습 기록, --dynamic 검증 기록). 기록은 seed 열을 붙여 돌려준다."""
+    """앙상블용 시드 하나: 국면표, Mamba 학습 기록 · --dynamic 검증 기록 (seed 열), 검증 구간 국면."""
     encoder = _make_encoder(scfg, context)
     res = _fit_rolling(scfg, X, signal, start=start, encoder=encoder, data=data)
-    log = encoder.history_frame().assign(seed=scfg.seed) if encoder is not None else None
-    tuning = None if res.tuning is None else res.tuning.assign(seed=scfg.seed)
-    return _regime_table(res, signal), log, tuning
+    return {"regimes": _regime_table(res, signal),
+            "mamba_log": encoder.history_frame().assign(seed=scfg.seed) if encoder is not None else None,
+            "tuning": None if res.tuning is None else res.tuning.assign(seed=scfg.seed),
+            "valid_regimes": res.tuning_valid_regimes}
 
 
 class _SeedTag(logging.Filter):
@@ -587,12 +594,14 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
     regimes: Dict[int, pd.DataFrame] = {}
     mamba_logs: List[pd.DataFrame] = []
     tunings: List[pd.DataFrame] = []
+    valid_regimes: Dict[int, Optional[pd.DataFrame]] = {}  # (--dynamic) 시드별 검증 구간 국면
     _check_devices(cfg)  # GPU 가 없으면 데이터 처리 전에 실패
     if individual:
         jobs = {s: (_individual_job, (_seed_cfg(cfg, s, os.path.join(out, f"seed_{s}"), i),))
                 for i, s in enumerate(seeds)}
         seed_results = _run_seed_jobs(cfg, jobs)
         regimes = {s: r["regimes"] for s, r in seed_results.items()}
+        valid_regimes = {s: r.get("dynamic_valid_regimes") for s, r in seed_results.items()}
         data = seed_results[seeds[0]]["data"]
     else:
         data, signal_col, X, context = prepare_features(cfg)
@@ -606,13 +615,14 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
         fitted = _run_seed_jobs(cfg, {s: (_ensemble_job, (_seed_cfg(cfg, s, out, i), X, signal, start, context,
                                                           data))
                                       for i, s in enumerate(seeds)})
-        regimes = {s: reg for s, (reg, _, _) in fitted.items()}
-        mamba_logs = [log for _, log, _ in fitted.values() if log is not None]
-        tunings = [tuning for _, _, tuning in fitted.values() if tuning is not None]
+        regimes = {s: r["regimes"] for s, r in fitted.items()}
+        valid_regimes = {s: r["valid_regimes"] for s, r in fitted.items()}
+        mamba_logs = [r["mamba_log"] for r in fitted.values() if r["mamba_log"] is not None]
+        tunings = [r["tuning"] for r in fitted.values() if r["tuning"] is not None]
 
     result: Dict[str, Any] = {"config": cfg, "seeds": list(seeds), "seed_results": seed_results or None,
-                              "seed_regimes": regimes, "data": data, "seed_performance": None, "ensemble": None,
-                              "current_state": None, "performance": None}
+                              "seed_regimes": regimes, "seed_valid_regimes": valid_regimes, "data": data,
+                              "seed_performance": None, "ensemble": None, "current_state": None, "performance": None}
     if individual:
         states = _seed_states(seed_results)
         _save(states, out, "seed_current_state.csv", index=False)
@@ -636,6 +646,9 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
               f"{prefix}mamba_train_log.csv", index=False)
         _save(pd.concat(tunings, ignore_index=True) if tunings else None, ens_dir, f"{prefix}dynamic_tuning.csv",
               index=False)
+        if not individual:  # individual 이면 seed_<s>/ 에 있다
+            vr = [v.assign(seed=s) for s, v in valid_regimes.items() if v is not None]
+            _save(pd.concat(vr) if vr else None, ens_dir, f"{prefix}dynamic_valid_regimes.csv")
         _write_json(current, ens_dir, "current_state.json")
         if not cfg.inference:
             kw = _strategy_kwargs(cfg, bear)
@@ -692,7 +705,7 @@ def _target_cfg(cfg: PipelineConfig, index: int, out_dir: str) -> PipelineConfig
     return dataclasses.replace(cfg, mamba_targets=(target,), mamba_loss_weights=tuple(lw), use_features=use,
                                jump_penalty=jp, separate=False, separate_weights=(), separate_features={},
                                separate_jump_penalty={}, separate_loss_weights={}, ensemble_bear_vote=vote,
-                               out_dir=out_dir)
+                               dynamic_blend_target=cfg.dynamic_blend, out_dir=out_dir)
 
 
 def blend_name(targets: Sequence[str], weights: Sequence[float]) -> str:
@@ -701,6 +714,63 @@ def blend_name(targets: Sequence[str], weights: Sequence[float]) -> str:
     if len(used) == 1:
         return used[0]
     return "_".join(f"{t}{w:.4g}" for t, w in zip(targets, weights))
+
+
+def dynamic_blend(cfg: PipelineConfig, members: Dict[str, pd.DataFrame], valid: Dict[str, pd.DataFrame],
+                  owner: Dict[str, int], data: pd.DataFrame, targets: Sequence[str]
+                  ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """--dynamic --separate: 재추정마다 테스트 구간 직전 검증 구간에서 섞는 비중을 고른다.
+
+    members 는 모델(타깃 × 시드)별 국면표, valid 는 같은 모델이 재추정마다 고른 후보의 검증 구간 국면 · 상태 확률
+    (``DynamicTuner.valid_regimes_frame``: 검증 구간 시작 전 데이터로만 학습), owner 는 모델 → 타깃 번호.
+    재추정 d 마다 비중 후보(``separate_blends``)로 검증 구간 확률을 섞어 (테스트 구간과 같은 방식: 타깃 비중을 시드 수로
+    나눔, --ensemble-bear-vote) 0/1 전략을 백테스트하고, ``dynamic_metric`` 이 가장 큰 비중(같으면 앞쪽)을 골라
+    테스트 구간 [d, 다음 재추정) 에 그 비중으로 섞은 국면을 쓴다.
+
+    Returns: (날짜별 국면표 + 고른 비중 w_<타깃>, 재추정 × 비중 후보별 검증 성과)
+    """
+    n_own = [sum(o == i for o in owner.values()) for i in range(len(targets))]
+    blends = cfg.separate_blends
+    wcols = [f"w_{t}" for t in targets]
+
+    def mix(regs: Dict[str, pd.DataFrame], w: Sequence[float]) -> pd.DataFrame:
+        return ensemble_regimes(regs, cfg.n_states, cfg.ensemble_bear_vote, column="regime_{}",
+                                weights={m: w[owner[m]] / n_own[owner[m]] for m in regs})
+
+    full = [mix(members, w) for w in blends]  # 비중 후보마다 전체 기간을 섞은 국면 (테스트 구간에서 골라 씀)
+    refit = full[0]["refit_date"]
+    rows: List[Dict[str, Any]] = []
+    parts: List[pd.DataFrame] = []
+    for d in refit.drop_duplicates():
+        vregs = {m: v.loc[v["refit_date"] == d] for m, v in valid.items()}
+        common = None
+        for v in vregs.values():
+            common = v.index if common is None else common.intersection(v.index)
+        if common is None or len(common) == 0:
+            logger.warning("dynamic blend %s: 모든 타깃의 검증 구간 국면이 없어 이 테스트 구간을 건너뜀",
+                           pd.Timestamp(d).date())
+            continue
+        cand = []
+        for w in blends:
+            vb = mix(vregs, w)
+            score, metrics = score_regimes(cfg, data, vb["regime"])
+            cand.append({"refit_date": d, "valid_start": vb.index[0], "valid_end": vb.index[-1], "n_valid": len(vb),
+                         **dict(zip(wcols, w)), "score": score, "selected": False, **metric_columns(metrics)})
+        best = int(np.argmax([c["score"] for c in cand]))  # 같은 점수면 앞쪽 비중
+        cand[best]["selected"] = True
+        rows.extend(cand)
+        seg = full[best].loc[refit == d].copy()
+        at = seg.columns.get_loc("refit_date") + 1
+        for j, (col, v) in enumerate(zip(wcols, blends[best])):
+            seg.insert(at + j, col, v)
+        parts.append(seg)
+        logger.info("dynamic blend %s: valid %s~%s (%d days) → %s (%s %.3f)", pd.Timestamp(d).date(),
+                    cand[best]["valid_start"].date(), cand[best]["valid_end"].date(), cand[best]["n_valid"],
+                    ", ".join(f"{t} {v:.3g}" for t, v in zip(targets, blends[best])), cfg.dynamic_metric,
+                    cand[best]["score"])
+    if not parts:
+        raise ValueError("--dynamic --separate: 섞는 비중을 고를 검증 구간이 없습니다")
+    return pd.concat(parts), pd.DataFrame(rows)
 
 
 def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
@@ -714,6 +784,8 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
     날짜마다 Σ 타깃 비중 × (그 타깃의 시드 평균 상태 확률) 로 섞고 argmax 를 국면으로 삼는다
     (--ensemble-bear-vote 면 비중으로 가중한 bear 표 비율). separate_blends 의 비중마다 blend_<이름>/ 에 저장하고,
     타깃 단독(비중 1)과 함께 separate_performance.csv · separate_current_state.csv 로 한 번에 비교한다.
+    --dynamic 이고 비중 후보가 2개 이상이면 재추정마다 직전 검증 구간에서 비중을 골라 섞은 결과를 blend_dynamic/ 에
+    함께 저장한다 (``dynamic_blend``).
     --inference 와 함께 쓰면 백테스트 없이 현재 반기 국면만 섞는다.
     """
     out = cfg.out_dir
@@ -734,6 +806,7 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
 
     target_results: Dict[str, Dict[str, Any]] = {}
     members: Dict[str, pd.DataFrame] = {}  # 섞을 개별 모델 (타깃 × 시드) 의 국면표
+    valid: Dict[str, pd.DataFrame] = {}    # (--dynamic) 모델별 검증 구간 국면 (비중 선택용)
     owner: Dict[str, int] = {}             # 모델 → 타깃 번호
     for i, t in enumerate(targets):
         tcfg = _target_cfg(cfg, i, os.path.join(out, f"target_{t}"))
@@ -743,10 +816,14 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
                     ",".join(f"{v:g}" for v in tcfg.mamba_loss_weights) or "mean", ",".join(tcfg.use_features) or "all")
         res = run_pipeline(tcfg)
         target_results[t] = res
-        regs = res["seed_regimes"] if len(tcfg.seed_list) > 1 else {None: res["regimes"]}
+        multi = len(tcfg.seed_list) > 1
+        regs = res["seed_regimes"] if multi else {None: res["regimes"]}
+        valids = res["seed_valid_regimes"] if multi else {None: res.get("dynamic_valid_regimes")}
         for s, reg in regs.items():
             key = t if s is None else f"{t}_seed{s}"
             members[key], owner[key] = reg, i
+            if valids.get(s) is not None:
+                valid[key] = valids[s]
     data = target_results[targets[0]]["data"]
     n_states, bear = cfg.n_states, cfg.n_states - 1
     n_own = [sum(o == i for o in owner.values()) for i in range(len(targets))]
@@ -756,10 +833,10 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
     entries += [(blend_name(targets, w), w) for w in cfg.separate_blends if max(w) < 1.0]
     prefix = "inference_" if cfg.inference else ""
     kw = _strategy_kwargs(cfg, bear)
+    wcols = [f"w_{t}" for t in targets]
     runs: Dict[str, Dict[str, Any]] = {}
-    for name, w in entries:
-        reg = ensemble_regimes(members, n_states, cfg.ensemble_bear_vote, column="regime_{}",
-                               weights={m: w[owner[m]] / n_own[owner[m]] for m in members})
+
+    def add_run(name: str, reg: pd.DataFrame, w: Sequence[float]) -> Dict[str, Any]:
         for i, t in enumerate(targets):  # 타깃별 (시드 평균) 상태 확률
             own = [m for m in members if owner[m] == i]
             for k in range(n_states):
@@ -768,18 +845,40 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
         current.update({"weights": dict(zip(targets, w)), "agreement": float(reg["agreement"].iloc[-1]),
                         "bear_vote": float(reg["bear_vote"].iloc[-1]), "bear_vote_threshold": cfg.ensemble_bear_vote,
                         "target_prob_bear": {t: float(reg[f"prob_{bear}_{t}"].iloc[-1]) for t in targets}})
-        run: Dict[str, Any] = {"weights": w, "regimes": reg, "current_state": current}
+        run: Dict[str, Any] = {"weights": tuple(w), "regimes": reg, "current_state": current, "dynamic": False}
         if not cfg.inference:
             run["strategy"] = run_0_1_strategy(reg["regime"], data, delay=cfg.delay, **kw)
             run["performance"] = performance_table(run["strategy"], name="Blend strategy")
         runs[name] = run
+        return run
 
+    for name, w in entries:
+        add_run(name, ensemble_regimes(members, n_states, cfg.ensemble_bear_vote, column="regime_{}",
+                                       weights={m: w[owner[m]] / n_own[owner[m]] for m in members}), w)
     blends = [name for name, _ in entries[len(targets):]]
+    if cfg.dynamic_blend:  # 재추정마다 직전 검증 구간에서 고른 비중으로 섞기 (현재 비중 = 마지막 재추정에서 고른 값)
+        missing = [m for m in members if m not in valid]
+        if missing:
+            raise ValueError(f"--dynamic --separate: 검증 구간 국면이 없는 모델이 있습니다 ({missing})")
+        reg, tuning = dynamic_blend(cfg, members, valid, owner, data, targets)
+        run = add_run("dynamic", reg, tuple(float(reg[c].iloc[-1]) for c in wcols))
+        last = tuning[tuning["selected"]].iloc[-1]
+        run.update(dynamic=True, tuning=tuning)
+        run["current_state"].update(valid_start=pd.Timestamp(last["valid_start"]).date().isoformat(),
+                                    valid_end=pd.Timestamp(last["valid_end"]).date().isoformat(),
+                                    valid_metric=cfg.dynamic_metric, valid_score=float(last["score"]))
+        blends.append("dynamic")
+
     for name in blends:
         run, d = runs[name], os.path.join(out, f"blend_{name}")
         os.makedirs(d, exist_ok=True)
         _save(run["regimes"], d, f"{prefix}regimes.csv")
         _write_json(run["current_state"], d, "current_state.json")
+        if run["dynamic"]:
+            _save(run["tuning"], d, f"{prefix}dynamic_tuning.csv", index=False)
+            if cfg.plots and not cfg.inference:
+                plotting.plot_dynamic_blend(run["tuning"], targets, cfg.dynamic_metric,
+                                            os.path.join(d, "dynamic_weights.png"))
         if cfg.inference:
             if cfg.plots:
                 plotting.plot_inference(run["regimes"], data["close"], bear, os.path.join(d, "inference.png"))
@@ -791,13 +890,13 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
         _save(run["regime_summary"], d, "regime_summary.csv", index=False)
         _save(run["delay_robustness"], d, "delay_robustness.csv")
         if cfg.plots:
-            desc = ", ".join(f"{t} {v:.0%}" for t, v in zip(targets, run["weights"]))
+            desc = ("dynamic weights" if run["dynamic"]
+                    else ", ".join(f"{t} {v:.0%}" for t, v in zip(targets, run["weights"])))
             plotting.plot_regimes_cumret(run["strategy"], bear, os.path.join(d, "regimes_cumret.png"),
                                          {t: runs[t]["strategy"] for t in targets},
                                          title=f"Separate targets blend ({desc})", label="Blend strategy")
             plotting.plot_delay_robustness(run["delay_robustness"], os.path.join(d, "delay_robustness.png"))
 
-    wcols = [f"w_{t}" for t in targets]
     states = pd.DataFrame([{"name": n, **dict(zip(wcols, r["weights"])),
                             **{k: r["current_state"][k] for k in ("asof", "label", "prob_bear", "days_in_regime",
                                                                   "bear_vote")}}
@@ -806,18 +905,18 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
     table = None
     if not cfg.inference:
         per = pd.DataFrame({n: r["performance"].loc["Blend strategy"] for n, r in runs.items()}).T
-        per = pd.concat([pd.DataFrame([r["weights"] for r in runs.values()], index=per.index, columns=wcols), per],
-                        axis=1)
+        w_rows = [(np.nan,) * len(targets) if r["dynamic"] else r["weights"] for r in runs.values()]  # dynamic: 시기별
+        per = pd.concat([pd.DataFrame(w_rows, index=per.index, columns=wcols), per], axis=1)
         table = pd.concat([per, runs[targets[0]]["performance"].drop(index="Blend strategy")])
         table.index.name = "portfolio"
         _save(table, out, "separate_performance.csv")
         if cfg.plots:
-            main = blends[0] if blends else targets[0]
+            main = blends[-1] if "dynamic" in runs else blends[0] if blends else targets[0]
             plotting.plot_regimes_cumret(runs[main]["strategy"], bear, os.path.join(out, "separate_cumret.png"),
                                          {n: r["strategy"] for n, r in runs.items() if n != main},
                                          title=f"Separate targets ({', '.join(targets)})", label=main)
 
-    first = runs[blends[0]] if blends else None
+    first = runs["dynamic"] if "dynamic" in runs else runs[blends[0]] if blends else None
     return {"config": cfg, "targets": targets, "target_results": target_results, "data": data, "blends": runs,
             "separate_current_state": states, "separate_performance": table,
             "current_state": first["current_state"] if first else None,
