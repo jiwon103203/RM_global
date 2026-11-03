@@ -13,6 +13,7 @@ regime_jm/
   features.py            2) 피처 세트 (paper / example / extra) + 사용자 변수 변환
   mamba_encoder.py          (--encoder mamba) 피처 시퀀스 → Mamba hidden 벡터
   rolling.py             3) 1·7월 재추정 + 사이 구간 온라인 추론 (Jump Model)
+  dynamic.py                (--dynamic) 재추정마다 직전 6개월 검증 구간으로 jump penalty · learning rate 선택
   sparse_pin.py             Sparse Jump Model (피처 고정 지원)
   backtest.py            4) 0/1 전략 백테스트 · 성과 · 거래 지연 로버스트니스
   hmm_benchmark.py       5) Gaussian HMM 벤치마크 (--hmm)
@@ -49,6 +50,9 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --sep
     --separate-jump-penalty return=80 mdd=30                        # 타깃마다 다른 jump penalty
 python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --mamba-horizons 1,5,20 --separate \
     --separate-loss-weights return=0.5,0.25,0.25 mdd=1,1,2           # 타깃마다 다른 손실 가중치
+python run_pipeline.py data.csv --dynamic --dynamic-jump-penalty 10,30,50,100   # 직전 6개월 검증으로 jump penalty 선택
+python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty 10,30,50,100 \
+    --dynamic-lr 1e-4,5e-4,1e-3                                       # jump penalty · learning rate 동시 선택
 ```
 
 `--encoder`는 Jump Model 앞에 붙는 단계일 뿐이라, 아래 데이터·피처·모델·재추정·백테스트 옵션은 `--encoder none`과 `mamba`에서 똑같이 동작합니다.
@@ -62,6 +66,7 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --mam
 | 인코더 | `--encoder none\|mamba`, `--device auto\|cuda\|cuda:N`, `--mamba-seq-len 60`, `--mamba-warmup-context`, `--mamba-d-model 8`, `--mamba-d-state 32`, `--mamba-d-conv 4`, `--mamba-expand 2`, `--mamba-layers 4`, `--mamba-dropout 0.1`, `--mamba-epochs 100`, `--mamba-patience 10`, `--mamba-batch-size 1024`, `--mamba-lr 5e-4`, `--mamba-valid-frac 0.2`, `--mamba-horizons 1`, `--mamba-targets return`, `--mamba-loss-weights`, `--separate`, `--separate-weights`, `--separate-features`, `--separate-jump-penalty`, `--separate-loss-weights` |
 | 모델 | `--model jm\|sjm`, `--discrete`, `--n-states 2`, `--jump-penalty 50`, `--max-feats`, `--pin-features`, `--n-init 10`, `--clip-mul 3`, `--center-distance` |
 | 재추정 | `--train-window 3000`, `--min-train 500`, `--refit-months 1,7`, `--oos-start` |
+| 동적 학습 | `--dynamic`, `--dynamic-jump-penalty`, `--dynamic-lr`, `--dynamic-valid-months 6`, `--dynamic-metric sharpe\|sortino\|calmar\|cagr\|information_ratio` |
 | 백테스트 | `--delay 1`, `--delays 1,2,3,5,10`, `--min-cash 0`, `--max-cash 1`, `--cost-bps 10`, `--backtest-ret absolute\|relative` |
 | 여러 시드 | `--n-seeds 1` (`--seed`부터 연속), `--seeds 0,1,2,3,4`, `--seed-mode ensemble\|individual\|both` (both), `--ensemble-bear-vote 0.4`, `--seed-workers 1`, `--seed-devices cuda:0,cuda:1` |
 | HMM | `--hmm`, `--hmm-states 2`, `--hmm-refit 21`, `--hmm-median 5` |
@@ -87,6 +92,15 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --mam
   - `--separate-jump-penalty return=80 mdd=30`: 타깃마다 Jump Model의 jump penalty를 따로 정합니다. `타깃=값` 형식(`타깃:값`도 가능)으로 타깃마다 하나씩 주고(0 이상), 주지 않은 타깃은 `--jump-penalty`를 씁니다. 각 타깃의 `target_<타깃>/run_config.json`의 `jump_penalty`에 실제 값이 남습니다.
   - `--separate-loss-weights return=0.5,0.25,0.25 mdd=1,1,2`: 타깃마다 Mamba의 horizon별 MSE 가중치를 따로 정합니다. `타깃=값,값` 형식(`타깃:값,..`도 가능)으로 타깃마다 하나씩, horizon 수만큼 주고(0 이상, 합으로 정규화), 주지 않은 타깃은 `--mamba-loss-weights`(없으면 단순 평균)를 씁니다. 각 타깃의 `target_<타깃>/run_config.json`의 `mamba_loss_weights`에 실제 값이 남습니다.
   - `--mamba-loss-weights`는 horizon 수만큼 주면 각 타깃 모델에 그대로, 타깃 × horizon 수만큼 주면 각 타깃 모델에 자기 몫만 씁니다(`--separate-loss-weights`에 준 타깃은 그쪽이 우선). 타깃은 순서대로 하나씩 학습하며, 시드 병렬(`--seed-workers`)은 타깃마다 적용됩니다.
+- `--dynamic`: 재추정마다 테스트 구간 `[d, 다음 재추정)` 직전 `--dynamic-valid-months`(기본 6)개월 `[d - 6개월, d)`를 검증 구간으로 두고, 후보 중 검증 구간 성과가 가장 좋은 jump penalty · Mamba learning rate로 학습합니다.
+  1. 후보마다 검증 구간 시작 직전 `--train-window` 행(검증용 학습창)으로 (Mamba →) Jump Model을 학습하고, 검증 구간을 온라인 추론해 같은 설정(`--delay`, 거래비용, `--min-cash/--max-cash`, `--backtest-ret`)의 0/1 전략을 백테스트한 뒤 `--dynamic-metric`(기본 Sharpe)을 잽니다. Mamba는 learning rate 후보마다 한 번만 학습하고(본 학습과 같은 시드), jump penalty 후보는 그 hidden 벡터로 Jump Model만 다시 적합합니다.
+  2. 지표가 가장 큰 후보(같으면 후보 목록 앞쪽, lr → jump penalty 순)를 골라, 일반 실행처럼 d 직전 학습창 전체(검증 구간 포함)로 다시 학습해 테스트 구간을 추론합니다. 지표를 계산할 수 없으면(예: 검증 구간 내내 현금이라 변동성 0) 0으로 봅니다.
+  - `--dynamic-jump-penalty 10,30,50,100`: jump penalty 후보 (0 이상). 주지 않으면 `--jump-penalty`로 고정합니다.
+  - `--dynamic-lr 1e-4,5e-4,1e-3`: (`--encoder mamba`) learning rate 후보 (0 초과). 주지 않으면 `--mamba-lr`로 고정합니다. 둘 중 하나는 후보가 2개 이상이어야 합니다.
+  - `--dynamic-metric`: `sharpe`(기본) · `sortino` · `calmar` · `cagr` · `information_ratio`(`--backtest-ret relative`). 클수록 좋은 값으로 고릅니다.
+  - 검증용 학습창이 `--min-train` 행보다 짧거나 검증 구간이 20거래일보다 짧은 재추정은 건너뛰므로, 첫 테스트 구간이 일반 실행보다 늦게 시작합니다(기본 설정이면 약 반기). 일반 실행과 같은 구간을 비교하려면 둘 다 `--oos-start`를 주세요.
+  - 비용: 재추정마다 Mamba 학습 `lr 후보 수 + 1`번, Jump Model 적합 `lr 후보 수 × jump penalty 후보 수 + 1`번.
+  - 여러 시드면 시드마다, `--separate`면 타깃마다(그 타깃 단독 전략의 검증 성과로) 따로 고릅니다. `--separate-jump-penalty`와 함께 쓰면 그 타깃의 jump penalty는 고정하고 lr만 고르며, `--dynamic-jump-penalty`와는 함께 쓸 수 없습니다. `--inference`와 함께 쓰면 최근 반기 직전 6개월로 골라 현재 반기만 추론합니다.
 - `--center-distance`: `regimes.csv`(`--inference`면 `inference_regimes.csv`)에 날짜별 상태 중심점과의 유클리드 거리 `dist_0..`를 추가합니다. 거리는 모델이 손실을 재는 공간(학습창 기준 클리핑·표준화, `sjm`이면 피처 가중치를 곱한 공간, `--encoder mamba`면 hidden 벡터)에서 그 반기를 맡은 재추정 모델의 중심점으로 계산합니다. Jump Model의 손실은 `0.5 × dist²`이며, jump penalty 때문에 국면이 항상 가장 가까운 중심점과 일치하지는 않습니다. 개별 모델의 값이라 여러 시드 실행에서는 `seed_<s>/`에만 들어가고 앙상블 표에는 없습니다.
 - 여러 시드 (`--n-seeds`/`--seeds`가 2개 이상): 시드는 Jump Model 초기값(`--n-init`)과 Mamba 가중치 초기화·배치 순서를 바꿉니다.
   - `individual`: 시드마다 전체 파이프라인을 `seed_<s>/`에 저장하고, 전략 성과의 평균·표준편차·최소·최대를 `seed_performance.csv`로 정리합니다.
@@ -107,7 +121,8 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --mam
 | `feat_weights.csv`, `weight_groups*.csv` | (sjm) 피처 가중치와 그룹별 비중 |
 | `regime_episodes.csv`, `similar_episodes.csv`, `length_scenarios.csv` | 에피소드, 유사 국면, 종료 시나리오 |
 | `hmm_regimes.csv`, `model_comparison.csv` | (--hmm) HMM 비교 |
-| `mamba_train_log.csv` | (--encoder mamba) 재추정별 epoch, train/valid loss (출력이 여러 개면 `valid_loss_h<h>` 또는 `valid_loss_<타깃>_h<h>`) |
+| `mamba_train_log.csv` | (--encoder mamba) 재추정별 epoch, train/valid loss (출력이 여러 개면 `valid_loss_h<h>` 또는 `valid_loss_<타깃>_h<h>`, `--dynamic`이면 고른 `mamba_lr`) |
+| `dynamic_tuning.csv`, `dynamic_mamba_train_log.csv`, `dynamic_params.png` | (--dynamic) 재추정 × 후보(`mamba_lr`, `jump_penalty`)별 검증 구간(`valid_start`~`valid_end`) 성과 `score`(= `--dynamic-metric`)·Sharpe·CAGR·MDD 등과 고른 후보 `selected`, 검증용 Mamba 학습 기록, 고른 값 추이 그림. 고른 값은 `refit_params.csv`의 `jump_penalty`·`mamba_lr` 열과 `current_state.json`에도 남습니다 |
 | `current_state.json`, `run_config.json`, `*.png` | 현재 국면, 실행 설정, 그림 |
 | `seed_<s>/`, `seed_performance.csv`, `seed_current_state.csv` | (여러 시드 · individual) 시드별 결과, 시드별 성과와 평균·표준편차, 시드별 현재 국면 |
 | `target_<타깃>/`, `blend_<이름>/`, `separate_performance.csv`, `separate_current_state.csv`, `separate_cumret.png` | (--separate) 타깃별 실행 결과, 비중별 섞은 결과(`regimes.csv`에 섞은 확률 `prob_k`, 타깃별 확률 `prob_k_<타깃>`, 모델별 국면 `regime_<타깃>[_seed<s>]`, `agreement`, `bear_vote`), 타깃 단독 · 비중별 성과 비교표와 현재 국면 |
@@ -126,6 +141,7 @@ python scripts/e2e_backtest.py --data_path data.csv --feature_set paper --e2e_pr
 ## 인과성 규칙 (`tests/`에서 검증)
 
 - 클리핑·표준화·Mamba 학습은 재추정일 이전 학습창으로만 합니다.
+- `--dynamic`의 후보 학습·검증 백테스트·선택은 재추정일 이전 데이터(검증 구간은 그 직전 6개월)로만 합니다.
 - t일의 국면(과 hidden 벡터)은 t일까지의 데이터만 씁니다.
 - 거래는 신호보다 `--delay`일 늦게 체결됩니다.
 

@@ -20,8 +20,10 @@ sys.path.insert(0, ROOT)
 import run_pipeline  # noqa: E402
 from regime_jm import mamba_encoder  # noqa: E402
 from regime_jm.config import PipelineConfig  # noqa: E402
+from regime_jm.dynamic import DynamicTuner  # noqa: E402
 from regime_jm.features import build_features  # noqa: E402
 from regime_jm.mamba_encoder import MambaEncoder, _windows, forward_targets, resolve_device  # noqa: E402
+from regime_jm.rolling import run_rolling_jm  # noqa: E402
 
 torch = pytest.importorskip("torch")
 
@@ -283,6 +285,7 @@ def test_cli_mamba_pipeline(cpu_mamba, asset_csv, tmp_path):
     assert set(reg["regime"]) <= {0, 1}
     assert {"center_h_0", "center_h_3"} <= set(params.columns)
     assert len(log) == params["refit_date"].nunique()
+    assert "mamba_lr" not in log.columns and not (out / "dynamic_tuning.csv").exists()  # --dynamic 에서만
     assert (out / "performance.csv").exists() and (out / "current_state.json").exists()
 
 
@@ -651,3 +654,89 @@ def test_cli_mamba_separate_multi_seed_inference(cpu_mamba, asset_csv, tmp_path)
     assert {"regime_return_seed0", "regime_mdd_seed1"} <= set(blend.columns)
     assert not (out / "separate_performance.csv").exists()
     assert len(pd.read_csv(out / "separate_current_state.csv")) == 3
+
+
+# ---------------------------------------------------------------------------
+# 동적 학습 (--dynamic)
+# ---------------------------------------------------------------------------
+
+DYN_ARGS = ["--dynamic", "--dynamic-jump-penalty", "5,50", "--dynamic-lr", "1e-3,3e-2"]
+
+
+def test_encoder_clone_keeps_backbone_and_resets_history():
+    X = build_features(simulate(), "paper")
+    y = pd.Series(np.random.default_rng(1).normal(0, 0.01, len(X)), index=X.index)
+    enc = MambaEncoder(SMALL, "cpu", GRUBackbone)
+    enc(X, y, 100, 400, 450)
+    twin = enc.clone(mamba_lr=1e-2, seed=7)
+    assert (twin.cfg.mamba_lr, twin.cfg.seed, twin.history) == (1e-2, 7, [])
+    assert twin.backbone_factory is GRUBackbone and twin.device == "cpu"
+    assert (enc.cfg.mamba_lr, enc.cfg.seed, len(enc.history)) == (SMALL.mamba_lr, SMALL.seed, 1)
+
+
+def test_dynamic_mamba_tuner_is_causal():
+    """검증용 Mamba 는 검증 구간 시작 전 행으로만 학습하므로 d 부터 피처 · 수익률을 바꿔도 d 까지의 선택은 그대로."""
+    X = build_features(simulate(), "paper")
+    y = pd.Series(np.random.default_rng(1).normal(0.0002, 0.01, len(X)), index=X.index)
+    cfg = dataclasses.replace(SMALL, dynamic=True, dynamic_jump_penalty=(5.0, 50.0), dynamic_lr=(1e-3, 3e-2),
+                              min_train=250, train_window=400, cont=False, n_init=2).validate()
+    roll = dict(model="jm", cont=False, n_init=2, train_window=400, min_train=250)
+
+    def run(X, y):
+        enc = MambaEncoder(cfg, "cpu", GRUBackbone)
+        tuner = DynamicTuner(cfg, pd.DataFrame({"asset_ret": y, "rf_ret": 0.0}), enc)
+        return run_rolling_jm(X, y, encoder=enc, tuner=tuner, **roll), tuner, enc
+
+    res, t1, enc = run(X, y)
+    h1 = t1.history_frame()
+    assert len(h1) == 4 * len(res.refit_dates) and set(h1["mamba_lr"]) == {1e-3, 3e-2}
+    sel = h1[h1["selected"]]
+    # 본 학습은 고른 lr 로, 검증용 Mamba 는 lr 후보마다 한 번씩 학습한다
+    assert [h["mamba_lr"] for h in enc.history] == list(sel["mamba_lr"])
+    assert len(t1.mamba_log_frame()) == 2 * len(res.refit_dates)
+
+    cut = res.refit_dates[1]
+    X2, y2 = X.copy(), y.copy()
+    X2.loc[cut:] = X2.loc[cut:] * 5 + 3
+    y2.loc[cut:] = -0.05
+    _, t2, _ = run(X2, y2)
+    h2 = t2.history_frame()
+    pd.testing.assert_frame_equal(h1[h1["refit_date"] <= cut], h2[h2["refit_date"] <= cut])
+
+
+def test_cli_mamba_dynamic(cpu_mamba, asset_csv, tmp_path):
+    """--dynamic (mamba): lr × jump penalty 후보를 검증하고, 고른 값으로 학습창 전체를 다시 학습한다."""
+    out = tmp_path / "dyn"
+    assert run_pipeline.main([asset_csv, "--out", str(out), *DYN_ARGS, *MAMBA_ARGS]) == 0
+    tun = pd.read_csv(out / "dynamic_tuning.csv", parse_dates=["refit_date"])
+    n_ref = tun["refit_date"].nunique()
+    first = tun[tun["refit_date"] == tun["refit_date"].iloc[0]]
+    assert list(first[["mamba_lr", "jump_penalty"]].itertuples(index=False, name=None)) == [
+        (1e-3, 5.0), (1e-3, 50.0), (3e-2, 5.0), (3e-2, 50.0)]  # lr → jump penalty 순
+    assert len(tun) == 4 * n_ref and (tun.groupby("refit_date")["selected"].sum() == 1).all()
+    sel = tun[tun["selected"]].set_index("refit_date")
+    log = pd.read_csv(out / "mamba_train_log.csv", parse_dates=["refit_date"]).set_index("refit_date")
+    np.testing.assert_allclose(log.loc[sel.index, "mamba_lr"], sel["mamba_lr"])
+    params = pd.read_csv(out / "refit_params.csv", parse_dates=["refit_date"]).drop_duplicates("refit_date")
+    params = params.set_index("refit_date")
+    np.testing.assert_allclose(params.loc[sel.index, "jump_penalty"], sel["jump_penalty"])
+    np.testing.assert_allclose(params.loc[sel.index, "mamba_lr"], sel["mamba_lr"])
+    vlog = pd.read_csv(out / "dynamic_mamba_train_log.csv", parse_dates=["refit_date", "valid_start"])
+    assert len(vlog) == 2 * n_ref and (vlog["valid_start"] < vlog["refit_date"]).all()
+    assert sorted(vlog["mamba_lr"].unique()) == [1e-3, 3e-2]
+    with open(out / "current_state.json", encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["mamba_lr"] == sel["mamba_lr"].iloc[-1] and state["jump_penalty"] == sel["jump_penalty"].iloc[-1]
+
+
+def test_cli_mamba_separate_dynamic(cpu_mamba, asset_csv, tmp_path):
+    """--separate 와 함께: 타깃마다 따로 고르고, --separate-jump-penalty 를 준 타깃은 jump penalty 를 고정한다."""
+    out = tmp_path / "sepdyn"
+    assert run_pipeline.main([asset_csv, "--out", str(out), *SEP_ARGS, "--dynamic", "--dynamic-lr", "1e-3,3e-2",
+                              "--separate-jump-penalty", "mdd=0"]) == 0
+    for t, jp in (("return", 50.0), ("mdd", 0.0)):
+        tun = pd.read_csv(out / f"target_{t}" / "dynamic_tuning.csv")
+        assert set(tun["jump_penalty"]) == {jp} and set(tun["mamba_lr"]) == {1e-3, 3e-2}
+    assert (out / "separate_performance.csv").exists()
+    assert run_pipeline.main([asset_csv, "--out", str(tmp_path / "bad"), *SEP_ARGS, "--dynamic",
+                              "--dynamic-jump-penalty", "5,50", "--separate-jump-penalty", "mdd=0"]) == 1

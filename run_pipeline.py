@@ -7,6 +7,7 @@
   │  features.py        2) EWM downside deviation · Sortino (+ extra / 커스텀 변수)
   │  rolling.py         3) 6개월마다 재추정(3000일 학습창) + 사이 구간 온라인 추론
   │  mamba_encoder.py      (--encoder mamba) 재추정마다 Mamba 학습 → hidden 벡터를 Jump Model 입력으로 (GPU)
+  │  dynamic.py            (--dynamic) 재추정마다 직전 6개월 검증 구간으로 jump penalty · learning rate 선택
   │  backtest.py        4) 0/1 전략 백테스트 · 성과표 · 거래 지연 로버스트니스
   │  hmm_benchmark.py   5) HMM 벤치마크와 비교 (--hmm)
   │  weights.py         6) 변수 유형별 가중 비중 (sjm)
@@ -32,6 +33,9 @@
         --separate-jump-penalty return=80 mdd=30
     python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --mamba-horizons 1,5,20 --separate \
         --separate-loss-weights return=0.5,0.25,0.25 mdd=1,1,2
+    python run_pipeline.py data.csv --dynamic --dynamic-jump-penalty 10,30,50,100
+    python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty 10,30,50,100 \
+        --dynamic-lr 1e-4,5e-4,1e-3 --dynamic-valid-months 6 --dynamic-metric sharpe
 """
 
 from __future__ import annotations
@@ -52,9 +56,10 @@ import pandas as pd
 
 from regime_jm import mamba_encoder, plotting
 from regime_jm.backtest import delay_robustness_table, performance_table, regime_summary, run_0_1_strategy
-from regime_jm.config import SEED_MODES, PipelineConfig
+from regime_jm.config import DYNAMIC_METRICS, SEED_MODES, PipelineConfig
 from regime_jm.data_io import (RF_UNITS, align_to_index, load_series, parse_extra_spec, prepare_inputs,
                                resolve_signal_return)
+from regime_jm.dynamic import DynamicTuner
 from regime_jm.features import FEATURE_SETS, apply_transform, build_features, expand_feature_names
 from regime_jm.hmm_benchmark import run_rolling_hmm
 from regime_jm.regime_episodes import (compare_episode_paths, episode_metrics, episode_paths, extract_episodes,
@@ -135,13 +140,36 @@ def _make_encoder(cfg: PipelineConfig, context: Optional[pd.DataFrame] = None
 
 
 def _fit_rolling(cfg: PipelineConfig, X: pd.DataFrame, signal: pd.Series, start=None,
-                 encoder=None) -> RollingJMResult:
+                 encoder=None, data: Optional[pd.DataFrame] = None) -> RollingJMResult:
+    """롤링 재추정. --dynamic 이면 data(검증 구간 백테스트용) 로 재추정마다 jump penalty · lr 을 고른다."""
     pinned = expand_feature_names(X.columns, cfg.pin_features)
-    return run_rolling_jm(X, signal, model=cfg.model, cont=cfg.cont, n_states=cfg.n_states,
-                          jump_penalty=cfg.jump_penalty, max_feats=cfg.max_feats, pinned=pinned or None,
-                          train_window=cfg.train_window, min_train=cfg.min_train, refit_months=cfg.refit_months,
-                          start=start, clip_mul=cfg.clip_mul, grid_size=cfg.grid_size, n_init=cfg.n_init,
-                          random_state=cfg.seed, encoder=encoder, center_distance=cfg.center_distance)
+    tuner = None
+    if cfg.dynamic:
+        if data is None:
+            raise ValueError("--dynamic 에는 검증 구간 백테스트용 data 가 필요합니다")
+        tuner = DynamicTuner(cfg, data, encoder)
+    res = run_rolling_jm(X, signal, model=cfg.model, cont=cfg.cont, n_states=cfg.n_states,
+                         jump_penalty=cfg.jump_penalty, max_feats=cfg.max_feats, pinned=pinned or None,
+                         train_window=cfg.train_window, min_train=cfg.min_train, refit_months=cfg.refit_months,
+                         start=start, clip_mul=cfg.clip_mul, grid_size=cfg.grid_size, n_init=cfg.n_init,
+                         random_state=cfg.seed, encoder=encoder, center_distance=cfg.center_distance, tuner=tuner)
+    if tuner is not None:
+        res.tuning, res.tuning_mamba_log = tuner.history_frame(), tuner.mamba_log_frame()
+    return res
+
+
+def _dynamic_state(cfg: PipelineConfig, res: RollingJMResult) -> Dict[str, Any]:
+    """(--dynamic) 현재 반기에 고른 jump penalty · lr 과 그 검증 성과 (current_state.json 용)."""
+    if res.tuning is None or res.tuning.empty:
+        return {}
+    last = res.tuning[res.tuning["selected"]].iloc[-1]
+    out: Dict[str, Any] = {"jump_penalty": float(last["jump_penalty"])}
+    if "mamba_lr" in last.index:
+        out["mamba_lr"] = float(last["mamba_lr"])
+    out.update(valid_start=pd.Timestamp(last["valid_start"]).date().isoformat(),
+               valid_end=pd.Timestamp(last["valid_end"]).date().isoformat(), valid_metric=cfg.dynamic_metric,
+               valid_score=float(last["score"]))
+    return out
 
 
 def _regime_table(res: RollingJMResult, signal: pd.Series) -> pd.DataFrame:
@@ -207,7 +235,7 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
         encoder.context = context
 
     # 3) 롤링 재추정 + 온라인 추론 (mamba: 재추정마다 Mamba 학습 → hidden 벡터)
-    res = _fit_rolling(cfg, X, signal, start=cfg.oos_start, encoder=encoder)
+    res = _fit_rolling(cfg, X, signal, start=cfg.oos_start, encoder=encoder, data=data)
     reg = _regime_table(res, signal)
 
     # 4) 백테스트
@@ -264,7 +292,10 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
     _save(hmm_regimes, out, "hmm_regimes.csv")
     _save(comparison, out, "model_comparison.csv")
     _save(encoder.history_frame() if encoder else None, out, "mamba_train_log.csv", index=False)
+    _save(res.tuning, out, "dynamic_tuning.csv", index=False)
+    _save(res.tuning_mamba_log, out, "dynamic_mamba_train_log.csv", index=False)
     current = _current_state(reg, res.n_states)
+    current.update(_dynamic_state(cfg, res))
     _write_json(current, out, "current_state.json")
 
     if cfg.plots:
@@ -281,6 +312,8 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
                                       state_label=state_label(res.bear_state, res.n_states))
         plotting.plot_similar_paths(paths, int(current_ep["episode_id"]), os.path.join(out, "similar_paths.png"),
                                     label=str(current_ep["label"]))
+        if res.tuning is not None:
+            plotting.plot_dynamic_params(res.tuning, cfg.dynamic_metric, os.path.join(out, "dynamic_params.png"))
 
     logger.info("current regime: %s", current)
     return {
@@ -289,6 +322,7 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
         "delay_robustness": delay_table, "hmm_regimes": hmm_regimes, "model_comparison": comparison,
         "weight_groups": groups, "episodes": episodes, "similar_episodes": similar,
         "episode_path_rmse": path_cmp, "length_scenarios": scenarios, "current_state": current,
+        "dynamic_tuning": res.tuning,
     }
 
 
@@ -318,11 +352,12 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
     dates = refit_schedule(X.index, cfg.refit_months, cfg.min_train)
     if not dates:
         raise ValueError("추론할 반기 시작점이 없습니다 (데이터 부족)")
-    res = _fit_rolling(cfg, X, signal, start=dates[-1], encoder=encoder)
+    res = _fit_rolling(cfg, X, signal, start=dates[-1], encoder=encoder, data=data)
     reg = _regime_table(res, signal)
 
     params = res.params
     current = _current_state(reg, res.n_states)
+    current.update(_dynamic_state(cfg, res))
     current.update({
         "train_start": pd.Timestamp(params["train_start"].iloc[0]).date().isoformat(),
         "train_end": pd.Timestamp(params["train_end"].iloc[0]).date().isoformat(),
@@ -338,6 +373,8 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
     _save(params, out, "inference_params.csv", index=False)
     _save(pd.DataFrame([current]), out, "inference_summary.csv", index=False)
     _save(encoder.history_frame() if encoder else None, out, "inference_mamba_train_log.csv", index=False)
+    _save(res.tuning, out, "inference_dynamic_tuning.csv", index=False)
+    _save(res.tuning_mamba_log, out, "inference_dynamic_mamba_train_log.csv", index=False)
     weights_now = None
     if res.feat_weights is not None:
         _save(res.feat_weights, out, "inference_feat_weights.csv")
@@ -349,7 +386,7 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
 
     logger.info("current regime: %s", current)
     return {"config": cfg, "data": data, "features": X, "result": res, "regimes": reg, "params": params,
-            "current_state": current, "weight_groups": weights_now}
+            "current_state": current, "weight_groups": weights_now, "dynamic_tuning": res.tuning}
 
 
 # ---------------------------------------------------------------------------
@@ -374,10 +411,13 @@ def _individual_job(scfg: PipelineConfig) -> Dict[str, Any]:
 
 
 def _ensemble_job(scfg: PipelineConfig, X: pd.DataFrame, signal: pd.Series, start,
-                  context: Optional[pd.DataFrame] = None):
+                  context: Optional[pd.DataFrame] = None, data: Optional[pd.DataFrame] = None):
+    """앙상블용 시드 하나: (국면표, Mamba 학습 기록, --dynamic 검증 기록). 기록은 seed 열을 붙여 돌려준다."""
     encoder = _make_encoder(scfg, context)
-    reg = _regime_table(_fit_rolling(scfg, X, signal, start=start, encoder=encoder), signal)
-    return reg, (encoder.history_frame().assign(seed=scfg.seed) if encoder is not None else None)
+    res = _fit_rolling(scfg, X, signal, start=start, encoder=encoder, data=data)
+    log = encoder.history_frame().assign(seed=scfg.seed) if encoder is not None else None
+    tuning = None if res.tuning is None else res.tuning.assign(seed=scfg.seed)
+    return _regime_table(res, signal), log, tuning
 
 
 class _SeedTag(logging.Filter):
@@ -546,6 +586,7 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
     seed_results: Dict[int, Dict[str, Any]] = {}
     regimes: Dict[int, pd.DataFrame] = {}
     mamba_logs: List[pd.DataFrame] = []
+    tunings: List[pd.DataFrame] = []
     _check_devices(cfg)  # GPU 가 없으면 데이터 처리 전에 실패
     if individual:
         jobs = {s: (_individual_job, (_seed_cfg(cfg, s, os.path.join(out, f"seed_{s}"), i),))
@@ -562,10 +603,12 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
             if not dates:
                 raise ValueError("추론할 반기 시작점이 없습니다 (데이터 부족)")
             start = dates[-1]
-        fitted = _run_seed_jobs(cfg, {s: (_ensemble_job, (_seed_cfg(cfg, s, out, i), X, signal, start, context))
+        fitted = _run_seed_jobs(cfg, {s: (_ensemble_job, (_seed_cfg(cfg, s, out, i), X, signal, start, context,
+                                                          data))
                                       for i, s in enumerate(seeds)})
-        regimes = {s: reg for s, (reg, _) in fitted.items()}
-        mamba_logs = [log for _, log in fitted.values() if log is not None]
+        regimes = {s: reg for s, (reg, _, _) in fitted.items()}
+        mamba_logs = [log for _, log, _ in fitted.values() if log is not None]
+        tunings = [tuning for _, _, tuning in fitted.values() if tuning is not None]
 
     result: Dict[str, Any] = {"config": cfg, "seeds": list(seeds), "seed_results": seed_results or None,
                               "seed_regimes": regimes, "data": data, "seed_performance": None, "ensemble": None,
@@ -591,6 +634,8 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
         _save(ens, ens_dir, f"{prefix}regimes.csv")
         _save(pd.concat(mamba_logs, ignore_index=True) if mamba_logs else None, ens_dir,
               f"{prefix}mamba_train_log.csv", index=False)
+        _save(pd.concat(tunings, ignore_index=True) if tunings else None, ens_dir, f"{prefix}dynamic_tuning.csv",
+              index=False)
         _write_json(current, ens_dir, "current_state.json")
         if not cfg.inference:
             kw = _strategy_kwargs(cfg, bear)
@@ -692,9 +737,10 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
     owner: Dict[str, int] = {}             # 모델 → 타깃 번호
     for i, t in enumerate(targets):
         tcfg = _target_cfg(cfg, i, os.path.join(out, f"target_{t}"))
-        logger.info("target %s (%d/%d), jump penalty %g, loss weights: %s, features: %s", t, i + 1, len(targets),
-                    tcfg.jump_penalty, ",".join(f"{v:g}" for v in tcfg.mamba_loss_weights) or "mean",
-                    ",".join(tcfg.use_features) or "all")
+        jp = (f"{tcfg.jump_penalty:g}" if not (tcfg.dynamic and tcfg.dynamic_jump_penalty)
+              else "dynamic " + ",".join(f"{v:g}" for v in tcfg.dynamic_jump_penalty))
+        logger.info("target %s (%d/%d), jump penalty %s, loss weights: %s, features: %s", t, i + 1, len(targets), jp,
+                    ",".join(f"{v:g}" for v in tcfg.mamba_loss_weights) or "mean", ",".join(tcfg.use_features) or "all")
         res = run_pipeline(tcfg)
         target_results[t] = res
         regs = res["seed_regimes"] if len(tcfg.seed_list) > 1 else {None: res["regimes"]}
@@ -937,6 +983,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="(--separate) 타깃별 horizon 별 MSE 가중치 (콤마, horizon 수만큼, 합으로 정규화). "
                         "예: return=0.5,0.25,0.25 mdd=1,1,2. 안 준 타깃은 --mamba-loss-weights")
 
+    g = p.add_argument_group("동적 학습 (--dynamic)")
+    g.add_argument("--dynamic", action="store_true",
+                   help="재추정마다 테스트 구간 직전 --dynamic-valid-months 개월을 검증 구간으로 두고, 후보 중 검증 구간 "
+                        "0/1 전략 성과가 가장 좋은 jump penalty · learning rate 로 학습창 전체를 다시 학습")
+    g.add_argument("--dynamic-jump-penalty", type=_float_list, metavar="JPS",
+                   help="jump penalty 후보 (콤마, 예: 10,30,50,100). 기본: --jump-penalty 고정")
+    g.add_argument("--dynamic-lr", type=_float_list, metavar="LRS",
+                   help="(--encoder mamba) learning rate 후보 (콤마, 예: 1e-4,5e-4,1e-3). 기본: --mamba-lr 고정")
+    g.add_argument("--dynamic-valid-months", type=int, default=d.dynamic_valid_months,
+                   help="검증 구간 길이 (개월, 테스트 구간 직전)")
+    g.add_argument("--dynamic-metric", choices=DYNAMIC_METRICS, default=d.dynamic_metric,
+                   help="검증 구간에서 최대화할 0/1 전략 지표 (information_ratio 는 --backtest-ret relative)")
+
     g = p.add_argument_group("롤링 재추정")
     g.add_argument("--train-window", type=int, default=d.train_window, help="최대 학습창 (거래일)")
     g.add_argument("--min-train", type=int, default=d.min_train, help="최소 학습창 (거래일)")
@@ -984,6 +1043,8 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
     values["mamba_targets"] = tuple(values["mamba_targets"])
     values["mamba_loss_weights"] = tuple(values["mamba_loss_weights"] or ())
     values["use_features"] = tuple(values["use_features"])
+    values["dynamic_jump_penalty"] = tuple(values["dynamic_jump_penalty"] or ())
+    values["dynamic_lr"] = tuple(values["dynamic_lr"] or ())
     values["separate_weights"] = tuple(tuple(w) for w in values["separate_weights"])
     separate_features: Dict[str, tuple] = {}
     for target, names in values["separate_features"]:
@@ -1056,6 +1117,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         agree = f", 시드 일치 {cur['seed_agreement']:.0%}" if "seed_agreement" in cur else ""
         if cur.get("bear_vote_threshold") is not None:
             agree += f", bear 표 {cur['bear_vote']:.0%} (기준 {cur['bear_vote_threshold']:.0%})"
+        if "valid_score" in cur:
+            agree += (f", 검증으로 고른 jump penalty {cur['jump_penalty']:g}"
+                      + (f" · lr {cur['mamba_lr']:g}" if "mamba_lr" in cur else "")
+                      + f" ({cur['valid_metric']} {cur['valid_score']:.2f})")
         print(f"[{cur['asof']}] {name}: {cur['label']} (bear 확률 {cur['prob_bear']:.1%}, "
               f"{cur['days_in_regime']}일째, 재추정 {cur['refit_date']}{agree})")
     perf = result.get("separate_performance")

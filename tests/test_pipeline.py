@@ -3,6 +3,7 @@
     pytest tests/test_pipeline.py
 """
 
+import dataclasses
 import json
 import os
 import sys
@@ -20,11 +21,13 @@ from regime_jm.backtest import (delay_robustness_table, max_drawdown, performanc
                                 performance_table, regime_to_weight, run_0_1_strategy, trade_legs)
 from regime_jm.data_io import (align_to_index, load_market_data, parse_extra_spec, prepare_inputs,  # noqa: E402
                                resolve_signal_return, rf_to_daily)
+from regime_jm.dynamic import DynamicTuner  # noqa: E402
 from regime_jm.features import apply_transform, build_features, expand_feature_names, feature_meta  # noqa: E402
 from regime_jm.hmm_benchmark import forward_filter, run_rolling_hmm, trailing_median  # noqa: E402
 from regime_jm.regime_episodes import (compare_episode_paths, episode_metrics, extract_episodes,  # noqa: E402
                                        length_scenarios, rank_similar_episodes)
-from regime_jm.rolling import WindowPreprocessor, refit_schedule, run_rolling_jm  # noqa: E402
+from regime_jm.rolling import (WindowPreprocessor, fit_window, infer_online, refit_schedule,  # noqa: E402
+                                run_rolling_jm)
 from regime_jm.sparse_pin import PinnedSparseJumpModel, solve_lasso_pinned  # noqa: E402
 from regime_jm.weights import group_weights, weight_shares  # noqa: E402
 
@@ -719,3 +722,171 @@ def test_cli_center_distance(files, tmp_path):
     assert run_pipeline.main([*base, "--out", str(tmp_path / "inf"), "--inference"]) == 0
     assert "dist_1" in pd.read_csv(tmp_path / "inf" / "inference_regimes.csv", index_col=0).columns
     assert run_pipeline.main([*base, "--n-seeds", "0"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 동적 학습 (--dynamic)
+# ---------------------------------------------------------------------------
+
+DYN_JP = (0.0, 10.0, 50.0, 200.0)
+
+
+def _dyn_inputs(ret: pd.Series):
+    data = pd.DataFrame({"asset_ret": ret, "rf_ret": 0.0001}, index=ret.index)
+    X = build_features(ret, "paper")
+    return data, X, ret.reindex(X.index)
+
+
+def test_dynamic_config():
+    args = run_pipeline.build_parser().parse_args(["d.csv", "--dynamic", "--dynamic-jump-penalty", "10, 50,100",
+                                                   "--dynamic-valid-months", "3", "--dynamic-metric", "calmar"])
+    cfg = run_pipeline.config_from_args(args).validate()
+    assert cfg.dynamic and cfg.dynamic_jump_penalty == (10.0, 50.0, 100.0) and cfg.dynamic_lr == ()
+    assert (cfg.dynamic_valid_months, cfg.dynamic_metric, cfg.dynamic_lr_grid) == (3, "calmar", (5e-4,))
+    d = PipelineConfig()
+    assert not d.dynamic and (d.dynamic_valid_months, d.dynamic_metric) == (6, "sharpe")
+    assert d.dynamic_jp_grid == (50.0,)
+    base = PipelineConfig(input="d.csv", dynamic=True, dynamic_jump_penalty=(10.0, 50.0))
+    for bad, match in [(dict(dynamic_jump_penalty=()), "2개 이상"), (dict(dynamic_jump_penalty=(50.0,)), "2개 이상"),
+                       (dict(dynamic_jump_penalty=(10.0, -1.0)), "0 이상"),
+                       (dict(dynamic_jump_penalty=(10.0, float("nan"))), "0 이상"),
+                       (dict(dynamic_jump_penalty=(10.0, 10.0)), "중복"),
+                       (dict(dynamic_lr=(1e-4, 1e-3)), "encoder mamba"),
+                       (dict(dynamic_valid_months=0), "valid-months"), (dict(dynamic_metric="mdd"), "dynamic-metric"),
+                       (dict(dynamic_metric="information_ratio"), "relative")]:
+        with pytest.raises(ValueError, match=match):
+            dataclasses.replace(base, **bad).validate()
+    with pytest.raises(ValueError, match="--dynamic 에서만"):
+        PipelineConfig(input="d.csv", dynamic_jump_penalty=(10.0, 50.0)).validate()
+    # mamba: learning rate 만 골라도 된다 (jump penalty 는 --jump-penalty 고정)
+    mamba = PipelineConfig(input="d.csv", encoder="mamba", dynamic=True, dynamic_lr=(1e-4, 1e-3)).validate()
+    assert mamba.dynamic_jp_grid == (50.0,) and mamba.dynamic_lr_grid == (1e-4, 1e-3)
+    for bad in [(1e-4, 0.0), (1e-4, float("inf"))]:
+        with pytest.raises(ValueError, match="dynamic-lr"):
+            dataclasses.replace(mamba, dynamic_lr=bad).validate()
+
+
+def test_dynamic_tuner_selects_best_validation_candidate():
+    """재추정마다 직전 6개월 검증 구간에서 후보별로 학습 · 백테스트하고, 가장 좋은 jump penalty 로 학습창 전체를
+    다시 학습해 테스트 구간을 추론한다."""
+    data, X, y = _dyn_inputs(simulate()[1])
+    cfg = PipelineConfig(input="d.csv", dynamic=True, dynamic_jump_penalty=DYN_JP, **FAST).validate()
+    tuner = DynamicTuner(cfg, data)
+    res = run_rolling_jm(X, y, jump_penalty=999.0, tuner=tuner, **FAST)
+    tun = tuner.history_frame()
+
+    # 검증 구간 시작 전에 min_train 행이 없는 앞쪽 재추정은 건너뛴다
+    plain = refit_schedule(X.index, (1, 7), 250)
+    assert res.refit_dates == [d for d in plain if X.index.searchsorted(d - pd.DateOffset(months=6)) >= 250]
+    assert res.refit_dates[0] > plain[0] and len(res.refit_dates) >= 4
+    assert len(tun) == len(DYN_JP) * len(res.refit_dates)
+    for d, g in tun.groupby("refit_date"):
+        assert list(g["jump_penalty"]) == list(DYN_JP) and g["selected"].sum() == 1
+        best = g[g["selected"]].iloc[0]
+        assert best.name == g["score"].idxmax()  # 점수가 가장 큰 후보 (같으면 앞쪽)
+        np.testing.assert_allclose(g["score"], g["sharpe"].fillna(0.0))
+        pos, v = X.index.get_loc(d), X.index.get_loc(best["valid_start"])
+        assert X.index[v - 1] < d - pd.DateOffset(months=6) <= X.index[v]  # 테스트 구간 직전 6개월
+        assert best["valid_end"] == X.index[pos - 1] and best["n_valid"] == pos - v
+        assert best["n_valid_train"] == min(v, 400)
+        assert (res.params.loc[res.params["refit_date"] == d, "jump_penalty"] == best["jump_penalty"]).all()
+
+    # 검증 성과는 검증용 학습창으로 적합 → 검증 구간 온라인 추론 → 0/1 전략 (delay 1, 10bp) 의 Sharpe
+    d = res.refit_dates[2]
+    row = tun[(tun["refit_date"] == d) & (tun["jump_penalty"] == 10.0)].iloc[0]
+    pos, v = X.index.get_loc(d), X.index.get_loc(row["valid_start"])
+    lo = max(0, v - 400)
+    m, prep = fit_window(X.iloc[lo:v], y.iloc[lo:v], model="jm", cont=False, n_init=3, jump_penalty=10.0)
+    proba = infer_online(m, prep, X.iloc[lo:v], X.iloc[v:pos])
+    regime = pd.Series(proba.to_numpy().argmax(axis=1), index=proba.index)
+    strat = run_0_1_strategy(regime, data, delay=1, cost_buy=0.001, cost_sell=0.001)
+    assert row["sharpe"] == pytest.approx(performance_metrics(strat["strat_ret"], strat["rf_ret"])["sharpe"])
+
+    # 테스트 구간은 고른 jump penalty 로 d 직전 학습창 전체를 학습한 결과 (그 값으로 고정한 실행과 같다)
+    for d in res.refit_dates[-2:]:
+        jp = tun.loc[(tun["refit_date"] == d) & tun["selected"], "jump_penalty"].iloc[0]
+        fixed = run_rolling_jm(X, y, jump_penalty=jp, start=d, **FAST)
+        seg = fixed.regimes[fixed.regimes["refit_date"] == d]
+        pd.testing.assert_frame_equal(res.regimes.loc[seg.index], seg)
+
+
+def test_dynamic_tuning_is_causal():
+    """재추정 d 의 선택은 d 이전 데이터만 쓴다: d 부터 수익률을 바꿔도 d 까지의 검증 성과 · 선택은 그대로."""
+    _, ret, _ = simulate()
+    cfg = PipelineConfig(input="d.csv", dynamic=True, dynamic_jump_penalty=DYN_JP, **FAST).validate()
+    data, X, y = _dyn_inputs(ret)
+    t1 = DynamicTuner(cfg, data)
+    r1 = run_rolling_jm(X, y, tuner=t1, **FAST)
+    cut = r1.refit_dates[3]
+    ret2 = ret.copy()
+    ret2.loc[cut:] = -3 * ret2.loc[cut:] + 0.002
+    data2, X2, y2 = _dyn_inputs(ret2)
+    t2 = DynamicTuner(cfg, data2)
+    run_rolling_jm(X2, y2, tuner=t2, **FAST)
+    h1, h2 = t1.history_frame(), t2.history_frame()
+    pd.testing.assert_frame_equal(h1[h1["refit_date"] <= cut], h2[h2["refit_date"] <= cut])
+    assert not np.allclose(h1.loc[h1["refit_date"] > cut, "score"], h2.loc[h2["refit_date"] > cut, "score"])
+
+
+def test_run_pipeline_dynamic(files, tmp_path):
+    res = run_pipeline.run_pipeline(input=files["asset"], out_dir=str(tmp_path), dynamic=True,
+                                    dynamic_jump_penalty=(5.0, 50.0, 150.0), dynamic_valid_months=3, **PIPE_FAST)
+    for name in ["dynamic_tuning.csv", "dynamic_params.png", "refit_params.csv", "performance.csv", "strategy.csv"]:
+        assert (tmp_path / name).exists(), name
+    assert not (tmp_path / "dynamic_mamba_train_log.csv").exists()
+    tun = pd.read_csv(tmp_path / "dynamic_tuning.csv", parse_dates=["refit_date", "valid_start", "valid_end"])
+    sel = tun[tun["selected"]]
+    assert list(sel["refit_date"]) == res["result"].refit_dates and len(tun) == 3 * len(sel)
+    assert (tun["valid_start"] >= tun["refit_date"] - pd.DateOffset(months=3)).all()
+    assert (tun["valid_end"] < tun["refit_date"]).all()
+    # 백테스트는 동적 재추정의 첫 테스트 구간부터
+    assert res["strategy"].index[0] >= res["result"].refit_dates[0]
+    state = json.loads((tmp_path / "current_state.json").read_text(encoding="utf-8"))
+    assert state["jump_penalty"] == sel["jump_penalty"].iloc[-1] and state["valid_metric"] == "sharpe"
+    assert state["valid_start"] == sel["valid_start"].iloc[-1].date().isoformat()
+    assert "mamba_lr" not in state
+
+
+def test_dynamic_inference_relative(files, tmp_path):
+    res = run_pipeline.run_pipeline(input=files["asset"], out_dir=str(tmp_path), inference=True, dynamic=True,
+                                    dynamic_jump_penalty=(5.0, 50.0, 150.0), relative_benchmark=files["bench"],
+                                    backtest_ret="relative", dynamic_metric="information_ratio", plots=False,
+                                    **PIPE_FAST)
+    tun = pd.read_csv(tmp_path / "inference_dynamic_tuning.csv")
+    assert len(tun) == 3 and tun["refit_date"].nunique() == 1 and "information_ratio" in tun.columns
+    np.testing.assert_allclose(tun["score"], tun["information_ratio"].fillna(0.0))
+    summary = pd.read_csv(tmp_path / "inference_summary.csv")
+    chosen = tun.loc[tun["selected"], "jump_penalty"].iloc[0]
+    assert summary["jump_penalty"].iloc[0] == chosen and res["params"]["jump_penalty"].iloc[0] == chosen
+    assert res["regimes"].index[0] == res["result"].refit_dates[0]
+
+
+def test_dynamic_multi_seed(files, tmp_path):
+    """시드마다 따로 고른다. ensemble 모드는 시드별 검증 기록을 seed 열과 함께 모은다."""
+    kw = dict(input=files["asset"], seeds=(1, 4), plots=False, dynamic=True, dynamic_jump_penalty=(5.0, 50.0),
+              **PIPE_FAST)
+    ens = run_pipeline.run_pipeline(out_dir=str(tmp_path / "e"), seed_mode="ensemble", **kw)
+    tun = pd.read_csv(tmp_path / "e" / "ensemble" / "dynamic_tuning.csv")
+    assert sorted(tun["seed"].unique()) == [1, 4]
+    both = run_pipeline.run_pipeline(out_dir=str(tmp_path / "b"), seed_mode="both", **kw)
+    pd.testing.assert_frame_equal(ens["ensemble"]["regimes"], both["ensemble"]["regimes"])
+    seed4 = pd.read_csv(tmp_path / "b" / "seed_4" / "dynamic_tuning.csv")
+    pd.testing.assert_frame_equal(tun[tun["seed"] == 4].drop(columns="seed").reset_index(drop=True), seed4)
+
+
+def test_cli_dynamic(files, tmp_path):
+    base = [files["asset"], "--discrete", "--train-window", "400", "--min-train", "250", "--n-init", "2",
+            "--delays", "1", "--no-plots", "-q"]
+    assert run_pipeline.main([*base, "--out", str(tmp_path / "dyn"), "--dynamic", "--dynamic-jump-penalty",
+                              "5,50"]) == 0
+    cfg = json.loads((tmp_path / "dyn" / "run_config.json").read_text(encoding="utf-8"))
+    assert cfg["dynamic"] is True and cfg["dynamic_jump_penalty"] == [5.0, 50.0]
+    assert (cfg["dynamic_valid_months"], cfg["dynamic_metric"]) == (6, "sharpe")
+    assert "jump_penalty" in pd.read_csv(tmp_path / "dyn" / "refit_params.csv").columns
+    # 일반 실행은 그대로
+    assert run_pipeline.main([*base, "--out", str(tmp_path / "plain")]) == 0
+    assert not (tmp_path / "plain" / "dynamic_tuning.csv").exists()
+    assert "jump_penalty" not in pd.read_csv(tmp_path / "plain" / "refit_params.csv").columns
+    for bad in (["--dynamic"], ["--dynamic-jump-penalty", "5,50"], ["--dynamic", "--dynamic-lr", "1e-4,1e-3"],
+                ["--dynamic", "--dynamic-jump-penalty", "5,50", "--dynamic-valid-months", "60"]):  # 검증 데이터 부족
+        assert run_pipeline.main([*base, "--out", str(tmp_path / "bad"), *bad]) == 1, bad

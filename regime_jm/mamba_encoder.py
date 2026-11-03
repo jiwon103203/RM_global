@@ -17,6 +17,7 @@ mamba-ssm 의 selective scan 은 CUDA 전용이라 GPU 가 필수다. torch · m
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional
@@ -172,6 +173,7 @@ class MambaEncoder:
 
         model = self.backbone_factory(Z.shape[1], c).to(self.device)
         info = {"refit_date": X.index[pos],
+                **({"mamba_lr": c.mamba_lr} if getattr(c, "dynamic", False) else {}),  # --dynamic: 고른 lr
                 **self._train(model, Xs[:n_tr], Ys[:n_tr], Xs[-n_val:], Ys[-n_val:],
                               target_labels(c.mamba_targets, horizons)),
                 "n_train_seq": n_tr, "n_valid_seq": n_val,
@@ -192,6 +194,13 @@ class MambaEncoder:
 
     def history_frame(self) -> pd.DataFrame:
         return pd.DataFrame(self.history)
+
+    def clone(self, **changes) -> "MambaEncoder":
+        """설정 일부(예: mamba_lr, seed)만 바꾸고 학습 기록은 비운 같은 인코더 (같은 장치 · 백본 · context)."""
+        new = copy.copy(self)
+        new.cfg = dataclasses.replace(self.cfg, **changes)
+        new.history = []
+        return new
 
     def _batches(self, n: int, rng: Optional[np.random.Generator] = None):
         order = rng.permutation(n) if rng is not None else np.arange(n)

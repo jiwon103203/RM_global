@@ -269,3 +269,33 @@ def plot_inference(regimes: pd.DataFrame, close: pd.Series, bear_state: int, pat
     _pct_axis(axes[1])
     axes[1].set_title("Bear probability (online)")
     return _save(fig, path)
+
+
+def plot_dynamic_params(tuning: pd.DataFrame, metric: str, path: str) -> str:
+    """(--dynamic) 재추정마다 고른 jump penalty · learning rate 와 검증 지표 (고른 후보 vs 후보 범위) small multiples."""
+    sel = tuning[tuning["selected"].astype(bool)].sort_values("refit_date")
+    dates = pd.to_datetime(sel["refit_date"])
+    panels = [("jump_penalty", "Selected jump penalty")]
+    if "mamba_lr" in sel.columns:
+        panels.append(("mamba_lr", "Selected Mamba learning rate"))
+    fig, axes = plt.subplots(len(panels) + 1, 1, figsize=(11, 2.4 * (len(panels) + 1)), sharex=True)
+    for ax, (col, title) in zip(axes, panels):
+        ax.step(dates, sel[col], where="post", color=SERIES[0], lw=LW)
+        ax.plot(dates, sel[col], "o", color=SERIES[0], ms=3.5, mec=SURFACE, mew=1)
+        cands = np.sort(tuning[col].unique())
+        if col == "mamba_lr":
+            ax.set_yscale("log")
+        ax.set_yticks(cands, [f"{v:g}" for v in cands])
+        ax.minorticks_off()
+        ax.set_title(title)
+    rng = tuning.groupby("refit_date")["score"].agg(["min", "max"])
+    rng.index = pd.to_datetime(rng.index)
+    ax = axes[-1]
+    ax.fill_between(rng.index, rng["min"], rng["max"], step="post", color=MUTED, alpha=0.2, lw=0,
+                    label="Candidate range")
+    ax.step(dates, sel["score"], where="post", color=SERIES[0], lw=LW, label="Selected")
+    ax.plot(dates, sel["score"], "o", color=SERIES[0], ms=3.5, mec=SURFACE, mew=1)
+    ax.axhline(0, color=AXIS, lw=0.8)
+    ax.set_title(f"Validation {metric} (previous window, before each refit)")
+    ax.legend(loc="upper left", ncol=2)
+    return _save(fig, path)

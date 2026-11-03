@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 SEED_MODES = ("ensemble", "individual", "both")
+DYNAMIC_METRICS = ("sharpe", "sortino", "calmar", "cagr", "information_ratio")  # --dynamic 검증 지표 (클수록 좋음)
 
 
 @dataclass
@@ -79,6 +80,14 @@ class PipelineConfig:
     separate_jump_penalty: Dict[str, float] = field(default_factory=dict)  # 타깃 → jump penalty (없으면 jump_penalty)
     separate_loss_weights: Dict[str, Tuple[float, ...]] = field(default_factory=dict)  # 타깃 → horizon 별 손실 가중치
 
+    # 동적 학습 (--dynamic): 재추정마다 테스트 구간 직전 dynamic_valid_months 개월 검증 구간의 0/1 전략 성과로
+    # jump penalty · Mamba learning rate 를 골라 학습 (regime_jm/dynamic.py)
+    dynamic: bool = False
+    dynamic_jump_penalty: Tuple[float, ...] = ()  # jump penalty 후보 (없으면 jump_penalty 고정)
+    dynamic_lr: Tuple[float, ...] = ()            # (mamba) learning rate 후보 (없으면 mamba_lr 고정)
+    dynamic_valid_months: int = 6                 # 검증 구간 길이 (개월)
+    dynamic_metric: str = "sharpe"                # 검증 구간에서 최대화할 지표 (DYNAMIC_METRICS)
+
     # 롤링 재추정
     train_window: int = 3000
     min_train: int = 500
@@ -137,6 +146,16 @@ class PipelineConfig:
             if w not in blends:
                 blends.append(w)
         return tuple(blends)
+
+    @property
+    def dynamic_jp_grid(self) -> Tuple[float, ...]:
+        """--dynamic 의 jump penalty 후보 (없으면 jump_penalty 하나)."""
+        return tuple(float(v) for v in self.dynamic_jump_penalty) or (float(self.jump_penalty),)
+
+    @property
+    def dynamic_lr_grid(self) -> Tuple[float, ...]:
+        """--dynamic 의 Mamba learning rate 후보 (없으면 mamba_lr 하나)."""
+        return tuple(float(v) for v in self.dynamic_lr) or (float(self.mamba_lr),)
 
     @property
     def cost_buy(self) -> float:
@@ -232,6 +251,31 @@ class PipelineConfig:
             raise ValueError("--separate-jump-penalty 는 --separate 에서만 쓸 수 있습니다")
         elif self.separate_loss_weights:
             raise ValueError("--separate-loss-weights 는 --separate 에서만 쓸 수 있습니다")
+        if self.dynamic:
+            jp, lr = tuple(self.dynamic_jump_penalty), tuple(self.dynamic_lr)
+            if self.dynamic_metric not in DYNAMIC_METRICS:
+                raise ValueError(f"--dynamic-metric 은 {', '.join(DYNAMIC_METRICS)} 중 하나여야 합니다 "
+                                 f"(got {self.dynamic_metric!r})")
+            if self.dynamic_metric == "information_ratio" and self.backtest_ret != "relative":
+                raise ValueError("--dynamic-metric information_ratio 는 --backtest-ret relative 에서만 쓸 수 있습니다")
+            if self.dynamic_valid_months < 1:
+                raise ValueError("--dynamic-valid-months 는 1 이상이어야 합니다")
+            if lr and self.encoder != "mamba":
+                raise ValueError("--dynamic-lr 는 --encoder mamba 에서만 쓸 수 있습니다")
+            if not all(math.isfinite(v) and v >= 0 for v in jp):
+                raise ValueError(f"--dynamic-jump-penalty 후보는 0 이상이어야 합니다 (got {list(jp)})")
+            if not all(math.isfinite(v) and v > 0 for v in lr):
+                raise ValueError(f"--dynamic-lr 후보는 0 보다 커야 합니다 (got {list(lr)})")
+            if len(set(jp)) != len(jp) or len(set(lr)) != len(lr):
+                raise ValueError("--dynamic-jump-penalty / --dynamic-lr 에 중복된 후보가 있습니다")
+            if len(self.dynamic_jp_grid) < 2 and len(self.dynamic_lr_grid) < 2:
+                raise ValueError("--dynamic 에는 --dynamic-jump-penalty 나 --dynamic-lr (--encoder mamba) 후보가 "
+                                 "2개 이상 필요합니다 (예: --dynamic-jump-penalty 10,30,50,100 --dynamic-lr 1e-4,5e-4,1e-3)")
+            if jp and self.separate_jump_penalty:
+                raise ValueError("--separate-jump-penalty 와 --dynamic-jump-penalty 는 함께 쓸 수 없습니다 (타깃별 jump "
+                                 "penalty 를 고정하려면 --separate-jump-penalty, 검증으로 고르려면 --dynamic-jump-penalty)")
+        elif self.dynamic_jump_penalty or self.dynamic_lr:
+            raise ValueError("--dynamic-jump-penalty / --dynamic-lr 는 --dynamic 에서만 쓸 수 있습니다")
         if self.n_seeds < 1:
             raise ValueError("--n-seeds 는 1 이상이어야 합니다")
         if len(set(self.seed_list)) != len(self.seed_list):

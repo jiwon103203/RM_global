@@ -9,6 +9,8 @@
 
 ``encoder`` (예: ``mamba_encoder.MambaEncoder``) 를 주면 1 이전에 [학습창 + 구간] 피처를 그 창에서 학습한
 표현(hidden 벡터)으로 바꾼 뒤 같은 절차로 Jump Model 을 적합한다.
+``tuner`` (예: ``dynamic.DynamicTuner``, --dynamic) 를 주면 재추정마다 그 이전 데이터로 jump penalty (와 인코더의
+learning rate) 를 먼저 고른 뒤 같은 절차로 학습한다.
 """
 
 from __future__ import annotations
@@ -46,6 +48,8 @@ class RollingJMResult:
     n_states: int = 2
     refit_dates: List[pd.Timestamp] = field(default_factory=list)
     last_model: Any = None
+    tuning: Optional[pd.DataFrame] = None           # (--dynamic) 재추정 × 후보별 검증 성과
+    tuning_mamba_log: Optional[pd.DataFrame] = None  # (--dynamic, mamba) 검증용 Mamba 학습 기록
 
     @property
     def bear_state(self) -> int:
@@ -201,7 +205,7 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
                    refit_months: Sequence[int] = (1, 7), start=None, end=None, clip_mul: float = 3.0,
                    grid_size: float = 0.05, n_init: int = 10, random_state: int = 0,
                    encoder: Optional[Callable[..., pd.DataFrame]] = None,
-                   center_distance: bool = False) -> RollingJMResult:
+                   center_distance: bool = False, tuner: Optional[Callable[..., dict]] = None) -> RollingJMResult:
     """6개월 재추정 + 온라인 추론으로 날짜별 국면을 만든다 (모듈 docstring 참고).
 
     Args:
@@ -212,6 +216,10 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
         encoder: ``encoder(X, y, lo, pos, seg_end)`` → X.iloc[lo:seg_end] 행의 새 피처.
             pos 이전 행으로만 학습해야 한다 (인과성)
         center_distance: True 면 regimes 에 상태별 중심점과의 거리 ``dist_0..`` 를 붙인다 (``center_distances``)
+        tuner: ``tuner(X, y, pos, fit)`` → 재추정 pos 에 쓸 {"jump_penalty": .., ..} (``dynamic.DynamicTuner``).
+            pos 이전 행으로만 골라야 한다. ``fit(X_fit, y_fit, X_new, jump_penalty)`` 는 X_fit 으로 적합한 모델
+            (같은 model · 전처리 설정) 의 X_new 온라인 상태 확률이다. 인코더 설정(learning rate)은 tuner 가 직접 바꾸고,
+            돌려준 값은 refit_params 에 열로 남는다. ``tuner.feasible(index, pos)`` 가 False 인 재추정 시점은 건너뛴다.
     """
     if train_window < min_train:
         raise ValueError("train_window 는 min_train 이상이어야 합니다")
@@ -221,6 +229,14 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
         raise ValueError("signal_ret 에 피처 날짜의 결측값이 있습니다")
 
     dates = refit_schedule(X.index, refit_months, min_train, start=start)
+    if tuner is not None:
+        n_all = len(dates)
+        dates = [d for d in dates if tuner.feasible(X.index, X.index.get_loc(d))]
+        if dates and len(dates) < n_all:
+            logger.info("tuner: 검증할 데이터가 모자란 재추정 %d개를 건너뜀 (첫 재추정 %s)", n_all - len(dates),
+                        dates[0].date())
+        if not dates:
+            raise ValueError(f"재추정할 수 있는 날짜가 없습니다: {tuner.requirement} (피처 {len(X)}행)")
     if not dates:
         raise ValueError(f"재추정할 수 있는 날짜가 없습니다: 첫 {'/'.join(map(str, refit_months))}월 첫 영업일 이전에 "
                          f"최소 {min_train}행이 필요합니다 (피처 {len(X)}행)")
@@ -228,11 +244,17 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
     model_kwargs = dict(model=model, n_states=n_states, jump_penalty=jump_penalty, cont=cont,
                         max_feats=max_feats, pinned=pinned, grid_size=grid_size, n_init=n_init,
                         random_state=random_state)
+
+    def fit_segment(X_fit: pd.DataFrame, y_fit: pd.Series, X_new: pd.DataFrame, jp: float) -> pd.DataFrame:
+        fm, fp = fit_window(X_fit, y_fit, clip_mul=clip_mul, **{**model_kwargs, "jump_penalty": jp})
+        return infer_online(fm, fp, X_fit, X_new)
+
     regime_parts, param_parts, weight_rows = [], [], []
     m = prep = X_tr = y_tr = None
     for i, d in enumerate(dates):
         pos = X.index.get_loc(d)
         lo = max(0, pos - train_window)
+        chosen = dict(tuner(X, y, pos, fit_segment)) if tuner is not None else {}  # 인코더 학습 전에 고른다
         X_tr, y_tr = X.iloc[lo:pos], y.iloc[lo:pos]
         seg_end = X.index.get_loc(dates[i + 1]) if i + 1 < len(dates) else len(X)
         X_seg = X.iloc[pos:seg_end]
@@ -240,7 +262,8 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
             H = encoder(X, y, lo, pos, seg_end)
             X_tr, X_seg = H.iloc[:pos - lo], H.iloc[pos - lo:]
 
-        m, prep = fit_window(X_tr, y_tr, clip_mul=clip_mul, **model_kwargs)
+        m, prep = fit_window(X_tr, y_tr, clip_mul=clip_mul,
+                             **{**model_kwargs, "jump_penalty": chosen.get("jump_penalty", jump_penalty)})
         proba = infer_online(m, prep, X_tr, X_seg)
         seg = pd.DataFrame({"regime": proba.to_numpy().argmax(axis=1)}, index=proba.index)
         for k in range(n_states):
@@ -255,6 +278,8 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
         params.insert(1, "train_start", X_tr.index[0])
         params.insert(2, "train_end", X_tr.index[-1])
         params.insert(3, "n_train", len(X_tr))
+        for j, (key, value) in enumerate(chosen.items()):
+            params.insert(4 + j, key, value)
         param_parts.append(params)
 
         if model == "sjm":
