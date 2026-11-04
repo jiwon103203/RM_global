@@ -55,6 +55,9 @@ python run_pipeline.py data.csv --encoder mamba --dynamic --dynamic-jump-penalty
     --dynamic-lr 1e-4,5e-4,1e-3                                       # jump penalty · learning rate 동시 선택
 python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --separate \
     --separate-weights 0 0.25 0.5 0.75 1 --dynamic --dynamic-lr 1e-4,5e-4,1e-3   # 섞는 비중도 재추정마다 선택
+python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mode best   # 직전 6개월 검증 최고 시드 하나로 예측
+python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --dynamic-jump-penalty 10,50,100 \
+    --seed-mode both,best --seed-workers 8                           # 시드 × jump penalty 선택, 개별 · 앙상블과 비교
 ```
 
 `--encoder`는 Jump Model 앞에 붙는 단계일 뿐이라, 아래 데이터·피처·모델·재추정·백테스트 옵션은 `--encoder none`과 `mamba`에서 똑같이 동작합니다.
@@ -70,7 +73,7 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --sep
 | 재추정 | `--train-window 3000`, `--min-train 500`, `--refit-months 1,7`, `--oos-start` |
 | 동적 학습 | `--dynamic`, `--dynamic-jump-penalty`, `--dynamic-lr`, `--dynamic-valid-months 6`, `--dynamic-metric sharpe\|sortino\|calmar\|cagr\|information_ratio` |
 | 백테스트 | `--delay 1`, `--delays 1,2,3,5,10`, `--min-cash 0`, `--max-cash 1`, `--cost-bps 10`, `--backtest-ret absolute\|relative` |
-| 여러 시드 | `--n-seeds 1` (`--seed`부터 연속), `--seeds 0,1,2,3,4`, `--seed-mode ensemble\|individual\|both` (both), `--ensemble-bear-vote 0.4`, `--seed-workers 1`, `--seed-devices cuda:0,cuda:1` |
+| 여러 시드 | `--n-seeds 1` (`--seed`부터 연속), `--seeds 0,1,2,3,4`, `--seed-mode ensemble\|individual\|both\|best` (both, 콤마로 여러 개), `--ensemble-bear-vote 0.4`, `--seed-workers 1`, `--seed-devices cuda:0,cuda:1` |
 | HMM | `--hmm`, `--hmm-states 2`, `--hmm-refit 21`, `--hmm-median 5` |
 
 - 피처 세트: `paper` = DD-log_10, sortino_20, sortino_60 / `example` = ret·DD-log·sortino × 5·20·60일 (9개) / `extra` = 9개 계열 × 5·20·60일 (27개).
@@ -88,7 +91,7 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --sep
 - `--separate`: `--mamba-targets`의 타깃을 한 Mamba로 함께 학습하지 않고, 타깃마다 그 타깃만 예측하는 Mamba → Jump Model을 따로 돌린 뒤(`target_<타깃>/`, 각자 일반 실행과 같은 결과 파일) 날짜마다 상태 확률을 비중대로 섞어 국면을 정합니다: `prob = Σ 비중 × (그 타깃의 시드 평균 상태 확률)`, argmax가 국면입니다. 상태 순서는 모든 모델이 같은 규칙(0 = bull, 마지막 = bear)이라 바로 섞을 수 있습니다.
   - `--separate-weights 0.7,0.3 0.5,0.5`: 섞을 비중 목록입니다. 비중마다 타깃 수만큼 콤마로 주고(`--mamba-targets` 순서, 합으로 정규화), 타깃이 2개면 첫 타깃 비중 하나만 줘도 됩니다(`0.3` = `0.3,0.7`). 여러 개 주면 학습은 한 번만 하고 비중마다 결과를 `blend_<이름>/`(예: `blend_return0.7_mdd0.3/`)에 저장합니다. 기본은 균등 비중 하나입니다.
   - `separate_performance.csv`에 타깃 단독(`return`, `mdd`)과 비중별 결과가 `w_<타깃>` 열과 함께 한 표로 정리되고, `separate_current_state.csv`에 각각의 현재 국면이, `separate_cumret.png`에 누적수익률이 함께 그려집니다. 비중 `1`(또는 `0`)은 타깃 단독 행과 같아 따로 폴더를 만들지 않습니다.
-  - 여러 시드(`--n-seeds`)와 함께 쓰면 타깃마다 시드 실행을 그대로 하고(`target_<타깃>/seed_<s>/`, `ensemble/`), 섞을 때는 타깃 비중을 그 타깃의 시드 수로 나눠 시드별 확률에 줍니다. `--ensemble-bear-vote X`를 주면 비중으로 가중한 bear 표 비율(`bear_vote`)이 X 이상인 날을 bear로 삼습니다(시드가 하나여도 사용 가능). `--inference`와 함께 쓰면 현재 반기 국면만 섞습니다.
+  - 여러 시드(`--n-seeds`)와 함께 쓰면 타깃마다 시드 실행을 그대로 하고(`target_<타깃>/seed_<s>/`, `ensemble/`), 섞을 때는 타깃 비중을 그 타깃의 시드 수로 나눠 시드별 확률에 줍니다. `--seed-mode`에 `best`가 있으면 시드 평균 대신 타깃마다 재추정별로 고른 검증 최고 시드의 확률을 섞습니다(`target_<타깃>/best/`, 모델별 국면 열 `regime_<타깃>_best`; `--dynamic`의 비중 선택도 고른 시드의 검증 구간 확률로 합니다). `--ensemble-bear-vote X`를 주면 비중으로 가중한 bear 표 비율(`bear_vote`)이 X 이상인 날을 bear로 삼습니다(시드가 하나여도 사용 가능). `--inference`와 함께 쓰면 현재 반기 국면만 섞습니다.
   - `--separate-features mdd=a,b,c return=b,c,d`: 타깃마다 Mamba에 넣을 입력 피처를 따로 정합니다. `타깃=피처,피처` 형식(`타깃:피처,..`도 가능)으로 타깃마다 하나씩 주고, 피처는 `--feature-set` · `--extra-features`로 만든(`--remove-series` 뒤) 피처 중에서 정확한 이름(`sortino_20`, `VIX[log]`) 또는 계열 이름(`sortino` = `sortino_5,sortino_20,sortino_60`)으로 고릅니다. 이름이 없으면 사용 가능한 피처 목록과 함께 오류가 납니다. 주지 않은 타깃은 `--use-features`(없으면 피처 전부)를 씁니다. `--separate-features`는 `--use-features`와 상관없이 전체 피처에서 고릅니다. 각 타깃의 `target_<타깃>/features.csv`에 실제 입력이, `run_config.json`의 `use_features`에 고른 이름이 남습니다.
     - 결측 행은 그 타깃이 고른 피처로만 판단하므로(예: 늦게 시작하는 사용자 변수를 안 쓰는 타깃은 그 앞 날짜도 사용) 타깃마다 시작일·재추정일이 다를 수 있고, 섞을 때는 모든 타깃에 있는 날짜만 씁니다.
   - `--separate-jump-penalty return=80 mdd=30`: 타깃마다 Jump Model의 jump penalty를 따로 정합니다. `타깃=값` 형식(`타깃:값`도 가능)으로 타깃마다 하나씩 주고(0 이상), 주지 않은 타깃은 `--jump-penalty`를 씁니다. 각 타깃의 `target_<타깃>/run_config.json`의 `jump_penalty`에 실제 값이 남습니다.
@@ -102,15 +105,20 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --sep
   - `--dynamic-metric`: `sharpe`(기본) · `sortino` · `calmar` · `cagr` · `information_ratio`(`--backtest-ret relative`). 클수록 좋은 값으로 고릅니다.
   - 검증용 학습창이 `--min-train` 행보다 짧거나 검증 구간이 20거래일보다 짧은 재추정은 건너뛰므로, 첫 테스트 구간이 일반 실행보다 늦게 시작합니다(기본 설정이면 약 반기). 일반 실행과 같은 구간을 비교하려면 둘 다 `--oos-start`를 주세요.
   - 비용: 재추정마다 Mamba 학습 `lr 후보 수 + 1`번, Jump Model 적합 `lr 후보 수 × jump penalty 후보 수 + 1`번.
-  - 여러 시드면 시드마다, `--separate`면 타깃마다(그 타깃 단독 전략의 검증 성과로) 따로 고릅니다. `--separate-jump-penalty`와 함께 쓰면 그 타깃의 jump penalty는 고정하고 lr만 고르며, `--dynamic-jump-penalty`와는 함께 쓸 수 없습니다. `--inference`와 함께 쓰면 최근 반기 직전 6개월로 골라 현재 반기만 추론합니다.
+  - 여러 시드면 시드마다, `--separate`면 타깃마다(그 타깃 단독 전략의 검증 성과로) 따로 고릅니다. `--seed-mode best`를 주면 **시드도** 검증 구간 성과로 고릅니다(아래 여러 시드의 `best`). `--separate-jump-penalty`와 함께 쓰면 그 타깃의 jump penalty는 고정하고 lr만 고르며, `--dynamic-jump-penalty`와는 함께 쓸 수 없습니다. `--inference`와 함께 쓰면 최근 반기 직전 6개월로 골라 현재 반기만 추론합니다.
   - `--separate`에서 `--separate-weights` 비중이 2개 이상이면 **섞는 비중도** 재추정마다 고릅니다(`blend_dynamic/`). 각 타깃은 고른 후보의 검증 구간 상태 확률(`target_<타깃>/dynamic_valid_regimes.csv`, 검증 구간 시작 전 데이터로만 학습한 모델의 온라인 추론)을 남기고, 재추정 d마다 비중 후보마다 이 확률을 테스트 구간과 같은 방식(타깃 비중을 시드 수로 나눔, `--ensemble-bear-vote`)으로 섞어 검증 구간에서 백테스트한 뒤 `--dynamic-metric`이 가장 큰 비중(같으면 `--separate-weights` 앞쪽)으로 테스트 구간을 섞습니다. 타깃 단독을 후보에 넣으려면 `0`·`1`도 주세요. 비중만 고를 때(`--dynamic-jump-penalty`·`--dynamic-lr` 없음)는 타깃마다 후보 하나로 검증 구간 국면만 만듭니다(재추정마다 Mamba 학습 1번 추가). 고정 비중 결과(`blend_<이름>/`)도 그대로 저장되어 `separate_performance.csv`에서 `dynamic` 행과 비교할 수 있고(`dynamic` 행의 `w_<타깃>`은 시기마다 달라 비움), `separate_current_state.csv`·`blend_dynamic/current_state.json`의 비중은 마지막 재추정에서 고른 값입니다.
 - `--center-distance`: `regimes.csv`(`--inference`면 `inference_regimes.csv`)에 날짜별 상태 중심점과의 유클리드 거리 `dist_0..`를 추가합니다. 거리는 모델이 손실을 재는 공간(학습창 기준 클리핑·표준화, `sjm`이면 피처 가중치를 곱한 공간, `--encoder mamba`면 hidden 벡터)에서 그 반기를 맡은 재추정 모델의 중심점으로 계산합니다. Jump Model의 손실은 `0.5 × dist²`이며, jump penalty 때문에 국면이 항상 가장 가까운 중심점과 일치하지는 않습니다. 개별 모델의 값이라 여러 시드 실행에서는 `seed_<s>/`에만 들어가고 앙상블 표에는 없습니다.
 - 여러 시드 (`--n-seeds`/`--seeds`가 2개 이상): 시드는 Jump Model 초기값(`--n-init`)과 Mamba 가중치 초기화·배치 순서를 바꿉니다.
   - `individual`: 시드마다 전체 파이프라인을 `seed_<s>/`에 저장하고, 전략 성과의 평균·표준편차·최소·최대를 `seed_performance.csv`로 정리합니다.
   - `ensemble`: 날짜마다 시드별 상태 확률을 평균해 argmax를 국면으로 삼고(이산형이면 다수결) 한 번 백테스트해 `ensemble/`에 저장합니다. HMM·에피소드 분석은 하지 않습니다.
   - `both`: 둘 다 하며, 앙상블은 개별 실행 결과를 재사용합니다. `seed_performance.csv`에 `ensemble` 행이 함께 들어갑니다.
+  - `best`: 재추정마다 시드 중 **검증 성과가 가장 좋은 시드 하나**를 골라, 그 시드의 모델로 다음 재추정 전까지(test 구간)를 예측합니다. 이어 붙인 국면으로 한 번 백테스트해 `best/`에 저장하고, 재추정별로 고른 시드와 모든 시드의 점수를 `best/seed_selection.csv`에 남깁니다. 같은 점수면 앞 시드를 고르고, NaN은 고르지 않습니다. 고르는 데 재추정일 이후 데이터는 쓰지 않습니다.
+    - `--dynamic`이면: 각 시드가 그 재추정에서 고른 후보(jump penalty · lr)의 직전 검증 구간(`--dynamic-valid-months`) `--dynamic-metric`(기본 Sharpe, `dynamic_tuning.csv`의 `selected` 행 `score`)이 가장 큰 시드를 고릅니다. 결과적으로 시드 × lr × jump penalty 중 검증 구간 성과가 가장 좋은 조합을 고르는 것과 같고, test 구간은 고른 시드가 학습창 전체로 다시 학습한 모델입니다(검증용 · 본 학습 Mamba는 같은 시드). 시드가 후보라 `--dynamic-jump-penalty`·`--dynamic-lr` 없이도 쓸 수 있고, `--encoder none`(jm/sjm)에서도 됩니다. `seed_selection.csv`에 `valid_score`(+ 시드별 `valid_score_seed<s>`), 고른 시드의 `jump_penalty`·`mamba_lr`·`valid_start`~`valid_end`가, `best/dynamic_valid_regimes.csv`에 고른 시드의 검증 구간 국면이 들어갑니다.
+    - `--dynamic`이 아니면 (`--encoder mamba`): 학습창 뒤쪽 `--mamba-valid-frac` 구간의 Mamba early stopping 검증 손실(`mamba_train_log.csv`의 `valid_loss`, `--mamba-loss-weights`를 주면 그 가중합)이 가장 작은 시드를 고릅니다. 시드끼리 검증 구간 · 타깃이 같아 바로 비교할 수 있습니다.
+    - 시드마다 끝까지 학습하므로 비용은 다른 시드 모드와 같습니다(`--seed-workers`로 병렬 실행 가능).
+  - 여러 모드를 콤마로 함께 줄 수 있습니다 (예: `ensemble,best`, `both,best` = 개별 + 앙상블 + 검증 최고 시드). 학습은 한 번만 하고 결과를 재사용하며, `individual`이 있거나 `ensemble`과 `best`를 함께 주면 `seed_performance.csv`에 `ensemble` · `best` 행이 함께 들어갑니다.
   - `--ensemble-bear-vote X` (0~1): bear 국면에 더 빨리 반응하도록, bear로 판정한 시드 비율(`bear_vote`)이 X 이상인 날을 앙상블 bear로 삼습니다 (예: `0.4`면 5개 시드 중 2개). 나머지 날은 bear를 뺀 상태 중 평균 확률이 가장 큰 상태입니다. 상태 확률 평균(`prob_k`)은 그대로이고, 국면·전략·`current_state.json`(`bear_vote`, `bear_vote_threshold`)에 반영됩니다.
-  - `--inference`와 함께 쓰면 시드별 · 앙상블 현재 국면만 저장합니다.
+  - `--inference`와 함께 쓰면 시드별 · 앙상블 · 검증 최고 시드 현재 국면만 저장합니다 (`best/inference_seed_selection.csv`에 최근 재추정에서 고른 시드).
   - `--seed-workers N`: 시드 N개를 별도 프로세스에서 동시에 실행합니다 (기본 1 = 순차). 시드마다 프로세스가 따로라 난수 상태가 섞이지 않고, 결과 파일은 순차 실행과 같습니다. Mamba 모델이 작아 시드 하나로는 GPU를 다 쓰지 못하므로 동시에 돌리면 전체 시간이 줄어듭니다. 프로세스마다 CUDA 컨텍스트(수백 MB)와 학습 메모리가 따로 들므로 `nvidia-smi`로 메모리를 보며 4~8부터 늘려 보세요. 작업 프로세스의 BLAS/OpenMP 스레드는 `CPU 코어 수 / N`개로 제한합니다(`OMP_NUM_THREADS` 등을 직접 지정했으면 그 값 사용). 로그 줄 앞에는 `[seed s]`가 붙습니다.
   - `--seed-devices cuda:0,cuda:1` (`--encoder mamba`): 시드를 목록의 GPU에 돌아가며 배정합니다 (시드 0→cuda:0, 1→cuda:1, 2→cuda:0, …). 지정하지 않으면 모든 시드가 `--device`를 씁니다.
 
@@ -131,6 +139,7 @@ python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --sep
 | `seed_<s>/`, `seed_performance.csv`, `seed_current_state.csv` | (여러 시드 · individual) 시드별 결과, 시드별 성과와 평균·표준편차, 시드별 현재 국면 |
 | `target_<타깃>/`, `blend_<이름>/`, `separate_performance.csv`, `separate_current_state.csv`, `separate_cumret.png` | (--separate) 타깃별 실행 결과, 비중별 섞은 결과(`regimes.csv`에 섞은 확률 `prob_k`, 타깃별 확률 `prob_k_<타깃>`, 모델별 국면 `regime_<타깃>[_seed<s>]`, `agreement`, `bear_vote`), 타깃 단독 · 비중별 성과 비교표와 현재 국면 |
 | `ensemble/` | (여러 시드 · ensemble) `regimes.csv`(평균 확률, `agreement`, `bear_vote`, `regime_seed<s>`), `strategy.csv`, `performance.csv`, `delay_robustness.csv`, `current_state.json` |
+| `best/` | (여러 시드 · best) `regimes.csv`(재추정마다 고른 시드의 확률, `selected_seed`, `valid_score` 또는 `valid_loss`, `regime_seed<s>`), `seed_selection.csv`(재추정별 고른 시드 · 점수 · 시드별 점수, `--dynamic`이면 고른 `jump_penalty`·`mamba_lr`·검증 구간), `dynamic_valid_regimes.csv`(`--dynamic`, 고른 시드의 검증 구간 국면), `strategy.csv`, `performance.csv`, `delay_robustness.csv`, `current_state.json`(`selected_seed`) |
 
 `--inference`는 최근 반기 시작점 직전 학습창으로 한 번만 학습하고 현재 반기만 추론합니다 (`inference_*.csv`).
 

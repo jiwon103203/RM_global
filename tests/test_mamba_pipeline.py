@@ -795,3 +795,188 @@ def test_cli_mamba_separate_dynamic_blend_multi_seed_inference(cpu_mamba, asset_
     assert list(pd.read_csv(out / "separate_current_state.csv")["name"]) == ["return", "mdd", "return0.5_mdd0.5",
                                                                              "dynamic"]
     assert not (out / "separate_performance.csv").exists()
+
+
+# ---------------------------------------------------------------------------
+# --seed-mode best: 재추정마다 검증 성과가 가장 좋은 시드 하나로 다음 구간(test) 예측
+# ---------------------------------------------------------------------------
+
+def _seg_reg(probs_bear, refit_every=3, start="2020-01-01"):
+    """refit_every 행마다 재추정일이 바뀌는 국면표."""
+    p = np.asarray(probs_bear, dtype=float)
+    idx = pd.bdate_range(start, periods=len(p))
+    refit = idx[(np.arange(len(p)) // refit_every) * refit_every]
+    return pd.DataFrame({"regime": (p > 0.5).astype(int), "label": "x", "prob_0": 1 - p, "prob_1": p,
+                         "refit_date": refit, "signal_ret": 0.0}, index=idx)
+
+
+def _scores(refits, values, column="valid_loss", **extra):
+    return pd.DataFrame({"refit_date": refits, column: values, **extra})
+
+
+def test_select_seed_regimes():
+    regs = {0: _seg_reg([0.9, 0.8, 0.7, 0.1, 0.2, 0.3, 0.6, 0.6]),
+            3: _seg_reg([0.1, 0.2, 0.3, 0.9, 0.8, 0.7, 0.4, 0.4]),
+            5: _seg_reg([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.9, 0.9])}
+    refits = pd.DatetimeIndex(pd.unique(regs[0]["refit_date"]))
+    loss = {0: _scores(refits, [0.50, 0.90, 0.70]),
+            3: _scores(refits, [0.60, 0.40, 0.70]),       # 3번째 재추정은 0 과 동률 → 앞 시드 0
+            5: _scores(refits, [np.nan, 0.80, 0.75])}    # NaN 은 고르지 않는다
+    reg, sel, valid = run_pipeline.select_seed_regimes(regs, loss)
+    assert valid is None
+    assert list(sel["selected_seed"]) == [0, 3, 0]
+    np.testing.assert_allclose(sel["valid_loss"], [0.50, 0.40, 0.70])
+    assert {"valid_loss_seed0", "valid_loss_seed3", "valid_loss_seed5"} <= set(sel.columns)
+    assert sel.index.name == "refit_date" and list(sel.index) == list(refits)
+    # 각 구간은 그 재추정에서 고른 시드의 행 그대로
+    np.testing.assert_allclose(reg["prob_1"], [0.9, 0.8, 0.7, 0.9, 0.8, 0.7, 0.6, 0.6])
+    assert list(reg["selected_seed"]) == [0, 0, 0, 3, 3, 3, 0, 0]
+    assert list(reg.index) == list(regs[0].index)
+    assert list(reg["regime_seed3"]) == list(regs[3]["regime"]) and "signal_ret" in reg.columns
+    # 재추정일의 점수가 없으면 오류
+    with pytest.raises(ValueError, match="검증 점수"):
+        run_pipeline.select_seed_regimes(regs, {**loss, 5: _scores(refits[:2], [0.1, 0.1])})
+    with pytest.raises(ValueError, match="검증 점수"):
+        run_pipeline.select_seed_regimes(regs, {0: loss[0], 3: loss[3]})
+
+    # --dynamic: 클수록 좋은 검증 성과로 고르고, 고른 시드의 후보 · 검증 구간 국면을 같이 남긴다
+    score = {s: _scores(refits, v, "valid_score", jump_penalty=jp)
+             for s, v, jp in [(0, [0.2, 1.5, 0.0], [5.0, 50.0, 5.0]), (3, [0.9, 1.5, -0.3], [50.0, 5.0, 5.0]),
+                              (5, [0.1, 0.4, np.nan], [5.0, 5.0, 50.0])]}
+    vregs = {s: r.assign(refit_date=r["refit_date"]) for s, r in regs.items()}  # 검증 구간 국면 대용
+    reg, sel, valid = run_pipeline.select_seed_regimes(regs, score, "valid_score", maximize=True,
+                                                       valid_regimes=vregs)
+    assert list(sel["selected_seed"]) == [3, 0, 0]
+    np.testing.assert_allclose(sel["jump_penalty"], [50.0, 50.0, 5.0])  # 고른 시드가 고른 jump penalty
+    assert list(valid["selected_seed"]) == [3, 3, 3, 0, 0, 0, 0, 0]
+    np.testing.assert_allclose(valid["prob_1"], [0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.6, 0.6])
+
+
+def test_seed_mode_config():
+    assert PipelineConfig().seed_modes == ("individual", "ensemble")
+    assert PipelineConfig(seed_mode="best").seed_modes == ("best",)
+    assert PipelineConfig(seed_mode="best, both").seed_modes == ("individual", "ensemble", "best")
+    args = run_pipeline.build_parser().parse_args(["d.csv", "--encoder", "mamba", "--seed-mode", "Ensemble, best"])
+    cfg = run_pipeline.config_from_args(args).validate()
+    assert cfg.seed_mode == "ensemble,best" and cfg.seed_modes == ("ensemble", "best")
+    for bad in ("", "top", "ensemble,top"):
+        with pytest.raises(ValueError, match="seed-mode"):
+            PipelineConfig(input="d.csv", encoder="mamba", seed_mode=bad).validate()
+    with pytest.raises(ValueError, match="dynamic"):  # 검증 성과가 없다 (jm 만, --dynamic 없음)
+        PipelineConfig(input="d.csv", n_seeds=3, seed_mode="best").validate()
+    with pytest.raises(ValueError, match="ensemble-bear-vote"):
+        PipelineConfig(input="d.csv", encoder="mamba", n_seeds=3, seed_mode="best", ensemble_bear_vote=0.5).validate()
+    PipelineConfig(input="d.csv", encoder="mamba", n_seeds=3, seed_mode="best,ensemble",
+                   ensemble_bear_vote=0.5).validate()
+    # --dynamic: 시드가 후보라 jump penalty · lr 후보가 없어도 되고, 시드 실행(_seed_cfg)도 검증한다
+    dyn = PipelineConfig(input="d.csv", n_seeds=3, seed_mode="best", dynamic=True).validate()
+    run_pipeline._seed_cfg(dyn, 1, "x").validate()
+    with pytest.raises(ValueError, match="2개 이상"):
+        dataclasses.replace(dyn, seed_mode="both").validate()
+
+
+def test_cli_mamba_best_seed(cpu_mamba, asset_csv, tmp_path):
+    """(--dynamic 없음) 재추정마다 Mamba 검증 손실이 가장 낮은 시드의 국면으로 다음 구간을 예측해 백테스트한다."""
+    out = tmp_path / "best"
+    assert run_pipeline.main([asset_csv, "--out", str(out), "--n-seeds", "3", "--seed-mode", "best",
+                              *MAMBA_ARGS]) == 0
+    assert not (out / "seed_0").exists() and not (out / "ensemble").exists()
+    assert not (out / "seed_performance.csv").exists()
+    log = pd.read_csv(out / "best" / "mamba_train_log.csv", parse_dates=["refit_date"])
+    sel = pd.read_csv(out / "best" / "seed_selection.csv", index_col=0, parse_dates=True)
+    loss = log.pivot(index="refit_date", columns="seed", values="valid_loss").loc[sel.index]
+    assert list(sel["selected_seed"]) == [int(c) for c in loss.idxmin(axis=1)]
+    np.testing.assert_allclose(sel["valid_loss"], loss.min(axis=1))
+    reg = pd.read_csv(out / "best" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+    assert {"selected_seed", "valid_loss", "regime_seed0", "regime_seed2"} <= set(reg.columns)
+    assert (reg["selected_seed"] == sel.loc[reg["refit_date"], "selected_seed"].to_numpy()).all()
+    perf = pd.read_csv(out / "best" / "performance.csv", index_col=0)
+    assert "Best-seed strategy" in perf.index
+    with open(out / "best" / "current_state.json", encoding="utf-8") as f:
+        cur = json.load(f)
+    assert cur["selected_seed"] == int(sel["selected_seed"].iloc[-1]) and cur["seeds"] == [0, 1, 2]
+
+    # 개별 · 앙상블과 함께: 학습은 한 번, 고른 시드의 국면은 seed_<s>/regimes.csv 의 그 구간과 같다
+    allm = tmp_path / "all"
+    assert run_pipeline.main([asset_csv, "--out", str(allm), "--n-seeds", "3", "--seed-mode", "both,best",
+                              *MAMBA_ARGS]) == 0
+    reg_all = pd.read_csv(allm / "best" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+    pd.testing.assert_frame_equal(reg_all, reg)
+    for s in sel["selected_seed"].unique():
+        seed_reg = pd.read_csv(allm / f"seed_{s}" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+        rows = reg_all["selected_seed"] == s
+        np.testing.assert_allclose(reg_all.loc[rows, "prob_1"], seed_reg.loc[reg_all.index[rows], "prob_1"])
+    table = pd.read_csv(allm / "seed_performance.csv", index_col=0)
+    assert {"seed_0", "mean", "ensemble", "best", "Buy & Hold"} <= set(table.index)
+    assert float(table.loc["best", "sharpe"]) == pytest.approx(float(perf.loc["Best-seed strategy", "sharpe"]))
+    assert (allm / "ensemble" / "performance.csv").exists()
+
+    # 앙상블 + best 만: 두 결과를 seed_performance.csv 한 표로 비교
+    eb = tmp_path / "eb"
+    assert run_pipeline.main([asset_csv, "--out", str(eb), "--n-seeds", "3", "--seed-mode", "ensemble,best",
+                              *MAMBA_ARGS]) == 0
+    table = pd.read_csv(eb / "seed_performance.csv", index_col=0)
+    assert list(table.index[:2]) == ["ensemble", "best"] and "Buy & Hold" in table.index
+
+
+def test_cli_mamba_best_seed_inference(cpu_mamba, asset_csv, tmp_path):
+    out = tmp_path / "bestinf"
+    assert run_pipeline.main([asset_csv, "--out", str(out), "--n-seeds", "2", "--seed-mode", "best", "--inference",
+                              *MAMBA_ARGS]) == 0
+    sel = pd.read_csv(out / "best" / "inference_seed_selection.csv", index_col=0)
+    assert len(sel) == 1 and {"valid_loss_seed0", "valid_loss_seed1"} <= set(sel.columns)
+    reg = pd.read_csv(out / "best" / "inference_regimes.csv", index_col=0)
+    assert reg["refit_date"].nunique() == 1 and (reg["selected_seed"] == sel["selected_seed"].iloc[0]).all()
+    assert not (out / "best" / "performance.csv").exists()
+
+
+def test_cli_mamba_dynamic_best_seed(cpu_mamba, asset_csv, tmp_path, capsys):
+    """--dynamic --seed-mode best: 재추정마다 직전 검증 구간 성과(--dynamic-metric)가 가장 좋은 시드 하나로 다음
+    구간을 예측한다. 시드가 후보라 jump penalty · lr 후보 없이도 쓸 수 있다."""
+    out = tmp_path / "dynbest"
+    assert run_pipeline.main([asset_csv, "--out", str(out), "--n-seeds", "3", "--seed-mode", "both,best",
+                              "--dynamic", *MAMBA_ARGS]) == 0
+    tun = {s: pd.read_csv(out / f"seed_{s}" / "dynamic_tuning.csv", parse_dates=["refit_date"]) for s in range(3)}
+    score = pd.DataFrame({s: t[t["selected"]].set_index("refit_date")["score"] for s, t in tun.items()})
+    sel = pd.read_csv(out / "best" / "seed_selection.csv", index_col=0, parse_dates=True)
+    score = score.loc[sel.index]
+    assert list(sel["selected_seed"]) == [int(c) for c in score.idxmax(axis=1)]  # 같으면 앞 시드
+    np.testing.assert_allclose(sel["valid_score"], score.max(axis=1))
+    assert {"valid_start", "valid_end", "jump_penalty", "mamba_lr", "valid_score_seed2"} <= set(sel.columns)
+
+    reg = pd.read_csv(out / "best" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+    for s in sel["selected_seed"].unique():
+        seed_reg = pd.read_csv(out / f"seed_{s}" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+        rows = reg["selected_seed"] == s
+        np.testing.assert_allclose(reg.loc[rows, "prob_1"], seed_reg.loc[reg.index[rows], "prob_1"])
+    vr = pd.read_csv(out / "best" / "dynamic_valid_regimes.csv", parse_dates=["date", "refit_date"])
+    assert (vr["date"] < vr["refit_date"]).all()
+    assert (vr["selected_seed"] == sel.loc[vr["refit_date"], "selected_seed"].to_numpy()).all()
+    with open(out / "best" / "current_state.json", encoding="utf-8") as f:
+        cur = json.load(f)
+    assert cur["selected_seed"] == int(sel["selected_seed"].iloc[-1]) and cur["valid_metric"] == "sharpe"
+    assert cur["valid_score"] == pytest.approx(sel["valid_score"].iloc[-1]) and "jump_penalty" in cur
+    assert "best" in pd.read_csv(out / "seed_performance.csv", index_col=0).index
+    printed = capsys.readouterr().out
+    assert "앙상블(3개 시드) 국면" in printed and "검증 최고 시드(3개 중) 국면" in printed
+    # 시드 하나뿐이면 후보가 없다
+    assert run_pipeline.main([asset_csv, "--out", str(tmp_path / "bad"), "--seed-mode", "both", "--dynamic",
+                              *MAMBA_ARGS]) == 1
+
+
+def test_cli_mamba_separate_dynamic_blend_best_seed(cpu_mamba, asset_csv, tmp_path):
+    """--separate --dynamic + best: 타깃마다 재추정별로 고른 시드 하나의 확률(검증 구간 포함)로 비중을 고르고 섞는다."""
+    out = tmp_path / "sepbest"
+    assert run_pipeline.main([asset_csv, "--out", str(out), *BLEND_ARGS, "--n-seeds", "2", "--seed-mode", "best",
+                              "--inference"]) == 0
+    best = {t: pd.read_csv(out / f"target_{t}" / "best" / "inference_regimes.csv", index_col=0, parse_dates=True)
+            for t in ("return", "mdd")}
+    assert all((out / f"target_{t}" / "best" / "inference_dynamic_valid_regimes.csv").exists()
+               for t in ("return", "mdd"))
+    blend = pd.read_csv(out / "blend_return0.5_mdd0.5" / "inference_regimes.csv", index_col=0, parse_dates=True)
+    np.testing.assert_allclose(blend["prob_1"], 0.5 * best["return"].loc[blend.index, "prob_1"]
+                               + 0.5 * best["mdd"].loc[blend.index, "prob_1"])
+    assert {"regime_return_best", "regime_mdd_best"} <= set(blend.columns)
+    assert not any(c.startswith("regime_return_seed") for c in blend.columns)
+    dyn = pd.read_csv(out / "blend_dynamic" / "inference_regimes.csv", index_col=0)
+    assert {"regime_return_best", "w_return", "w_mdd"} <= set(dyn.columns)

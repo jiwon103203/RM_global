@@ -6,7 +6,7 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-SEED_MODES = ("ensemble", "individual", "both")
+SEED_MODES = ("ensemble", "individual", "both", "best")
 DYNAMIC_METRICS = ("sharpe", "sortino", "calmar", "cagr", "information_ratio")  # --dynamic 검증 지표 (클수록 좋음)
 
 
@@ -50,7 +50,7 @@ class PipelineConfig:
     # 여러 시드: seeds 를 주면 그 목록, 아니면 seed, seed+1, ... (n_seeds 개)
     seeds: Tuple[int, ...] = ()
     n_seeds: int = 1
-    seed_mode: str = "both"                # ensemble | individual | both
+    seed_mode: str = "both"                # ensemble | individual | both | best (콤마로 여러 개, 예: "ensemble,best")
     ensemble_bear_vote: Optional[float] = None   # 앙상블: bear 표 비율이 이 값 이상이면 bear (기본: 확률 평균 argmax)
     seed_workers: int = 1                  # 동시에 실행할 시드 수 (시드마다 별도 프로세스)
     seed_devices: Tuple[str, ...] = ()     # (mamba) 시드를 돌아가며 배정할 GPU 목록, 예: ("cuda:0", "cuda:1")
@@ -124,6 +124,15 @@ class PipelineConfig:
         if self.seeds:
             return tuple(int(s) for s in self.seeds)
         return tuple(range(self.seed, self.seed + self.n_seeds))
+
+    @property
+    def seed_modes(self) -> Tuple[str, ...]:
+        """seed_mode (콤마로 여러 개) → 실행할 individual / ensemble / best (both = individual + ensemble)."""
+        modes = set()
+        for part in str(self.seed_mode or "").replace(" ", "").lower().split(","):
+            if part:
+                modes.update(("individual", "ensemble") if part == "both" else (part,))
+        return tuple(m for m in ("individual", "ensemble", "best") if m in modes)
 
     @property
     def separate_blends(self) -> Tuple[Tuple[float, ...], ...]:
@@ -275,11 +284,12 @@ class PipelineConfig:
                 raise ValueError(f"--dynamic-lr 후보는 0 보다 커야 합니다 (got {list(lr)})")
             if len(set(jp)) != len(jp) or len(set(lr)) != len(lr):
                 raise ValueError("--dynamic-jump-penalty / --dynamic-lr 에 중복된 후보가 있습니다")
+            # --seed-mode best 면 시드가 후보라 (시드 실행 각자는) jump penalty · lr 후보가 1개여도 검증한다
             if (len(self.dynamic_jp_grid) < 2 and len(self.dynamic_lr_grid) < 2 and not self.dynamic_blend
-                    and not self.dynamic_blend_target):
-                raise ValueError("--dynamic 에는 --dynamic-jump-penalty 나 --dynamic-lr (--encoder mamba) 후보, 또는 "
-                                 "--separate 의 --separate-weights 비중이 2개 이상 필요합니다 "
-                                 "(예: --dynamic-jump-penalty 10,30,50,100 --dynamic-lr 1e-4,5e-4,1e-3)")
+                    and not self.dynamic_blend_target and "best" not in self.seed_modes):
+                raise ValueError("--dynamic 에는 --dynamic-jump-penalty 나 --dynamic-lr (--encoder mamba) 후보, "
+                                 "--separate 의 --separate-weights 비중이 2개 이상, 또는 --seed-mode best 와 여러 시드가 "
+                                 "필요합니다 (예: --dynamic-jump-penalty 10,30,50,100 --dynamic-lr 1e-4,5e-4,1e-3)")
             if self.dynamic_blend_target and self.separate:
                 raise ValueError("dynamic_blend_target 은 --separate 의 타깃 실행 설정입니다")
             if jp and self.separate_jump_penalty:
@@ -301,12 +311,17 @@ class PipelineConfig:
                 raise ValueError(f"--seed-devices 는 auto, cuda, cuda:N 목록이어야 합니다 (got {bad})")
             if self.encoder != "mamba":
                 raise ValueError("--seed-devices 는 --encoder mamba 에서만 쓸 수 있습니다")
-        if self.seed_mode not in SEED_MODES:
-            raise ValueError(f"--seed-mode 는 {', '.join(SEED_MODES)} 중 하나여야 합니다")
+        parts = [m for m in str(self.seed_mode or "").replace(" ", "").lower().split(",") if m]
+        if not parts or any(m not in SEED_MODES for m in parts):
+            raise ValueError(f"--seed-mode 는 {', '.join(SEED_MODES)} 중에서 골라야 합니다 "
+                             f"(콤마로 여러 개 가능, 예: ensemble,best; got {self.seed_mode!r})")
+        if "best" in self.seed_modes and not (self.dynamic or self.encoder == "mamba"):
+            raise ValueError("--seed-mode best 는 시드를 검증 성과로 고르므로 --dynamic (직전 검증 구간의 "
+                             "--dynamic-metric) 또는 --encoder mamba (Mamba 검증 손실) 가 필요합니다")
         if self.ensemble_bear_vote is not None:
             if not 0.0 < self.ensemble_bear_vote <= 1.0:
                 raise ValueError("--ensemble-bear-vote 는 0 초과 1 이하의 비율이어야 합니다 (예: 0.4 = 40%)")
-            if not self.separate and (len(self.seed_list) < 2 or self.seed_mode == "individual"):
+            if not self.separate and (len(self.seed_list) < 2 or "ensemble" not in self.seed_modes):
                 raise ValueError("--ensemble-bear-vote 는 시드 2개 이상의 ensemble/both 실행 또는 --separate 에서만 "
                                  "쓸 수 있습니다")
         if self.delay < 0 or any(d < 0 for d in self.delays):

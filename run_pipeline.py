@@ -38,6 +38,10 @@
         --dynamic-lr 1e-4,5e-4,1e-3 --dynamic-valid-months 6 --dynamic-metric sharpe
     python run_pipeline.py data.csv --encoder mamba --mamba-targets return,mdd --separate \
         --separate-weights 0 0.25 0.5 0.75 1 --dynamic --dynamic-lr 1e-4,5e-4,1e-3
+    python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mode best
+    python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --dynamic-jump-penalty 10,50,100 \
+        --seed-mode both,best --seed-workers 8
+    python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --seed-mode best
 """
 
 from __future__ import annotations
@@ -71,6 +75,7 @@ from regime_jm.weights import current_weight_summary, group_weights, weight_grou
 
 logger = logging.getLogger("regime_jm")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+BEST_LABEL = "Best-seed strategy"
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +299,8 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
     _save(scenarios, out, "length_scenarios.csv", index=False)
     _save(hmm_regimes, out, "hmm_regimes.csv")
     _save(comparison, out, "model_comparison.csv")
-    _save(encoder.history_frame() if encoder else None, out, "mamba_train_log.csv", index=False)
+    mamba_log = encoder.history_frame() if encoder else None
+    _save(mamba_log, out, "mamba_train_log.csv", index=False)
     _save(res.tuning, out, "dynamic_tuning.csv", index=False)
     _save(res.tuning_mamba_log, out, "dynamic_mamba_train_log.csv", index=False)
     _save(res.tuning_valid_regimes, out, "dynamic_valid_regimes.csv")
@@ -326,7 +332,7 @@ def run_pipeline(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str,
         "delay_robustness": delay_table, "hmm_regimes": hmm_regimes, "model_comparison": comparison,
         "weight_groups": groups, "episodes": episodes, "similar_episodes": similar,
         "episode_path_rmse": path_cmp, "length_scenarios": scenarios, "current_state": current,
-        "dynamic_tuning": res.tuning, "dynamic_valid_regimes": res.tuning_valid_regimes,
+        "dynamic_tuning": res.tuning, "dynamic_valid_regimes": res.tuning_valid_regimes, "mamba_train_log": mamba_log,
     }
 
 
@@ -376,7 +382,8 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
     _save(reg, out, "inference_regimes.csv")
     _save(params, out, "inference_params.csv", index=False)
     _save(pd.DataFrame([current]), out, "inference_summary.csv", index=False)
-    _save(encoder.history_frame() if encoder else None, out, "inference_mamba_train_log.csv", index=False)
+    mamba_log = encoder.history_frame() if encoder else None
+    _save(mamba_log, out, "inference_mamba_train_log.csv", index=False)
     _save(res.tuning, out, "inference_dynamic_tuning.csv", index=False)
     _save(res.tuning_mamba_log, out, "inference_dynamic_mamba_train_log.csv", index=False)
     _save(res.tuning_valid_regimes, out, "inference_dynamic_valid_regimes.csv")
@@ -392,7 +399,7 @@ def run_inference(cfg: Optional[PipelineConfig] = None, **overrides) -> Dict[str
     logger.info("current regime: %s", current)
     return {"config": cfg, "data": data, "features": X, "result": res, "regimes": reg, "params": params,
             "current_state": current, "weight_groups": weights_now, "dynamic_tuning": res.tuning,
-            "dynamic_valid_regimes": res.tuning_valid_regimes}
+            "dynamic_valid_regimes": res.tuning_valid_regimes, "mamba_train_log": mamba_log}
 
 
 # ---------------------------------------------------------------------------
@@ -548,18 +555,102 @@ def ensemble_regimes(regimes: Dict[Any, pd.DataFrame], n_states: int, bear_vote:
     return pd.concat([ens, by_seed], axis=1)
 
 
-def seed_performance_table(seed_results: Dict[int, Dict[str, Any]],
-                           ensemble_perf: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """시드별 전략 성과 + 평균 · 표준편차 · 최소 · 최대 (+ 앙상블 · Buy & Hold · 벤치마크)."""
-    per = pd.DataFrame({f"seed_{s}": r["performance"].loc["JM strategy"] for s, r in seed_results.items()}).T
-    num = per.apply(pd.to_numeric, errors="coerce").dropna(axis=1, how="all")
-    stats = pd.DataFrame({"mean": num.mean(), "std": num.std(ddof=1), "min": num.min(), "max": num.max()}).T
-    ref = next(iter(seed_results.values()))["performance"]
-    parts = [per, stats]
-    if ensemble_perf is not None:
-        parts.append(ensemble_perf.loc[["Ensemble strategy"]].rename(index={"Ensemble strategy": "ensemble"}))
-    parts.append(ref.drop(index="JM strategy"))
-    table = pd.concat(parts)
+def seed_selection_scores(cfg: PipelineConfig, logs: Dict[Any, pd.DataFrame],
+                          tunings: Dict[Any, pd.DataFrame]) -> Tuple[Dict[Any, pd.DataFrame], str, bool]:
+    """--seed-mode best 로 시드를 고를 검증 점수: (시드별 재추정 점수표, 점수 열 이름, 클수록 좋은가).
+
+    --dynamic   각 시드가 고른 후보의 직전 검증 구간 --dynamic-metric (dynamic_tuning 의 selected 행 score → valid_score,
+                클수록 좋음). 그 후보의 jump_penalty · mamba_lr · 검증 구간도 함께 넘겨 선택표에 남긴다.
+    그 밖      (--encoder mamba) Mamba early stopping 검증 손실 (mamba_train_log 의 valid_loss, 작을수록 좋음).
+    """
+    if cfg.dynamic:
+        scores = {}
+        for s, tun in tunings.items():
+            sel = tun.loc[tun["selected"].astype(bool)]
+            cols = ["refit_date", "score", "valid_start", "valid_end", "jump_penalty", "mamba_lr"]
+            scores[s] = sel[[c for c in cols if c in sel.columns]].rename(columns={"score": "valid_score"})
+        return scores, "valid_score", True
+    return {s: log[["refit_date", "valid_loss"]] for s, log in logs.items()}, "valid_loss", False
+
+
+def select_seed_regimes(regimes: Dict[Any, pd.DataFrame], scores: Dict[Any, pd.DataFrame], column: str = "valid_loss",
+                        maximize: bool = False, valid_regimes: Optional[Dict[Any, Optional[pd.DataFrame]]] = None
+                        ) -> Tuple[pd.DataFrame, pd.DataFrame, Optional[pd.DataFrame]]:
+    """--seed-mode best: 재추정마다 검증 점수가 가장 좋은 시드 하나를 골라, 그 시드의 다음 구간(test) 국면을 이어 붙인다.
+
+    scores[s] 는 시드 s 의 재추정별 점수표 (refit_date 열, 점수 column 열, 고른 시드의 값을 선택표에 남길 다른 열;
+    ``seed_selection_scores``). 점수는 재추정일 이전 데이터로만 잰 값이라 (Mamba 검증 손실은 학습창 뒤쪽, --dynamic 은
+    직전 검증 구간 성과) 고르는 데 test 구간 데이터를 쓰지 않는다. maximize 면 큰 값, 아니면 작은 값을 고르고, 같으면 앞
+    시드, NaN 은 고르지 않는다. 국면표는 고른 시드의 행(상태 확률 · dist_k 등)을 그대로 쓴다. valid_regimes (--dynamic 검증
+    구간 국면) 를 주면 고른 시드의 것을 같은 방식으로 이어 붙인다 (--separate 의 섞는 비중 선택용).
+
+    Returns: (국면표: 고른 시드의 열 + selected_seed · <column> · regime_seed<s>,
+              선택표: 재추정일별 selected_seed · <column> · 고른 시드의 다른 열 · <column>_seed<s>,
+              고른 시드의 검증 구간 국면 또는 None)
+    """
+    seeds = list(regimes)
+    missing = [s for s in seeds if scores.get(s) is None or column not in scores[s].columns]
+    if missing:
+        raise ValueError(f"시드 {missing} 의 검증 점수({column})가 없습니다")
+    dates = pd.DatetimeIndex(pd.unique(regimes[seeds[0]]["refit_date"]))
+    tables = {}
+    for s in seeds:
+        tab = scores[s].set_index(pd.DatetimeIndex(scores[s]["refit_date"])).drop(columns="refit_date")
+        absent = dates.difference(tab.index)
+        if len(absent):
+            raise ValueError(f"시드 {s} 에 재추정일 {[d.date().isoformat() for d in absent]} 의 검증 점수({column})가 "
+                             "없습니다")
+        tables[s] = tab.loc[dates]
+    vals = np.column_stack([tables[s][column].to_numpy(dtype=float) for s in seeds])
+    vals = np.nan_to_num(vals, nan=-np.inf if maximize else np.inf)
+    chosen = [seeds[j] for j in (vals.argmax(axis=1) if maximize else vals.argmin(axis=1))]
+    selection = pd.concat([tables[s].loc[[d]] for d, s in zip(dates, chosen)])
+    selection.insert(0, "selected_seed", chosen)
+    for s in seeds:
+        selection[f"{column}_seed{s}"] = tables[s][column].to_numpy()
+    selection.index.name = "refit_date"
+
+    def pick(frames: Dict[Any, pd.DataFrame]) -> pd.DataFrame:
+        parts = []
+        for d, s in zip(dates, chosen):
+            f = frames[s]
+            part = f[pd.DatetimeIndex(f["refit_date"]) == d].copy()
+            part["selected_seed"] = s
+            part[column] = selection.at[d, column]
+            parts.append(part)
+        return pd.concat(parts)
+
+    reg = pick(regimes)
+    for s in seeds:
+        reg[f"regime_seed{s}"] = regimes[s]["regime"].reindex(reg.index)
+    reg.index.name = "date"
+    valid = None
+    if valid_regimes is not None and all(valid_regimes.get(s) is not None for s in set(chosen)):
+        valid = pick(valid_regimes)
+        valid.index.name = "date"
+    return reg, selection, valid
+
+
+def seed_performance_table(seed_results: Optional[Dict[int, Dict[str, Any]]],
+                           ensemble_perf: Optional[pd.DataFrame] = None,
+                           best_perf: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """시드별 전략 성과 + 평균 · 표준편차 · 최소 · 최대 (+ 앙상블 · 검증 최고 시드 · Buy & Hold · 벤치마크).
+
+    seed_results 가 없으면 (ensemble,best) 앙상블 · 검증 최고 시드 행만 비교한다.
+    """
+    parts, ref = [], None
+    if seed_results:
+        per = pd.DataFrame({f"seed_{s}": r["performance"].loc["JM strategy"] for s, r in seed_results.items()}).T
+        num = per.apply(pd.to_numeric, errors="coerce").dropna(axis=1, how="all")
+        stats = pd.DataFrame({"mean": num.mean(), "std": num.std(ddof=1), "min": num.min(), "max": num.max()}).T
+        parts += [per, stats]
+        ref = next(iter(seed_results.values()))["performance"].drop(index="JM strategy")
+    for key, perf, name in (("ensemble", ensemble_perf, "Ensemble strategy"), ("best", best_perf, BEST_LABEL)):
+        if perf is not None:
+            parts.append(perf.loc[[name]].rename(index={name: key}))
+            if ref is None:
+                ref = perf.drop(index=name)
+    table = pd.concat(parts + [ref])
     table.index.name = "portfolio"
     return table
 
@@ -570,30 +661,58 @@ def _seed_states(seed_results: Dict[int, Dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _backtest_combined(cfg: PipelineConfig, data: pd.DataFrame, reg: pd.DataFrame, out_dir: str, label: str,
+                       title: str, others: Optional[Dict[str, pd.DataFrame]] = None) -> Dict[str, Any]:
+    """시드를 합친 국면표(앙상블 · 검증 최고 시드)로 백테스트해 out_dir 에 저장한다 (--inference 면 그림만)."""
+    bear = cfg.n_states - 1
+    if cfg.inference:
+        if cfg.plots:
+            plotting.plot_inference(reg, data["close"], bear, os.path.join(out_dir, "inference.png"))
+        return {}
+    kw = _strategy_kwargs(cfg, bear)
+    strategy = run_0_1_strategy(reg["regime"], data, delay=cfg.delay, **kw)
+    perf = performance_table(strategy, name=label)
+    summary = regime_summary(reg["regime"], reg["signal_ret"], cfg.n_states)
+    delay_table = delay_robustness_table(reg["regime"], data, cfg.delays, **kw)
+    _save(strategy, out_dir, "strategy.csv")
+    _save(perf, out_dir, "performance.csv")
+    _save(summary, out_dir, "regime_summary.csv", index=False)
+    _save(delay_table, out_dir, "delay_robustness.csv")
+    if cfg.plots:
+        plotting.plot_regimes_cumret(strategy, bear, os.path.join(out_dir, "regimes_cumret.png"), others or None,
+                                     title=title, label=label)
+        plotting.plot_delay_robustness(delay_table, os.path.join(out_dir, "delay_robustness.png"))
+    return {"strategy": strategy, "performance": perf, "regime_summary": summary, "delay_robustness": delay_table}
+
+
 def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
     """여러 시드로 같은 설정을 돌린다 (Jump Model n_init 초기값 · Mamba 가중치 초기화/배치 순서가 시드에 따라 바뀐다).
 
-    seed_mode
+    seed_mode (콤마로 여러 개 가능, 예: ensemble,best. 학습은 한 번만 하고 결과를 재사용한다)
       individual  시드마다 전체 파이프라인을 seed_<s>/ 에 저장하고, 전략 성과의 평균·표준편차를 seed_performance.csv 로
       ensemble    시드별 국면 확률을 평균한 앙상블 국면으로 한 번 백테스트해 ensemble/ 에 저장 (HMM · 에피소드 분석은 생략)
-      both        둘 다 (앙상블은 individual 실행 결과를 재사용하므로 추가 학습이 없다)
-    --inference 와 함께 쓰면 백테스트 대신 현재 반기 추론 결과를 시드별 · 앙상블로 저장한다.
+      both        individual + ensemble
+      best        재추정마다 검증 성과가 가장 좋은 시드 하나만 골라 그 시드로 다음 구간(test)을 예측한 국면으로 한 번
+                  백테스트해 best/ 에 저장 (선택 내역 seed_selection.csv). 검증 성과는 --dynamic 이면 각 시드가 고른 후보의
+                  직전 검증 구간 --dynamic-metric (클수록 좋음), 아니면 (--encoder mamba) Mamba 검증 손실 (작을수록 좋음)
+    individual 이거나 ensemble 과 best 를 함께 쓰면 seed_performance.csv 에 한 표로 비교한다.
+    --inference 와 함께 쓰면 백테스트 대신 현재 반기 추론 결과를 시드별 · 앙상블 · 검증 최고 시드로 저장한다.
     seed_workers > 1 이면 시드 여러 개를 별도 프로세스에서 동시에 돌린다 (seed_devices 가 있으면 GPU 를 돌아가며 배정).
     """
     seeds = cfg.seed_list
     out = cfg.out_dir
     os.makedirs(out, exist_ok=True)
     _write_json(cfg.to_dict(), out, "run_config.json")
-    individual = cfg.seed_mode in ("individual", "both")
-    ensemble = cfg.seed_mode in ("ensemble", "both")
-    logger.info("multi-seed run: seeds=%s, mode=%s%s%s", list(seeds), cfg.seed_mode,
+    modes = cfg.seed_modes
+    individual, ensemble, best = ("individual" in modes), ("ensemble" in modes), ("best" in modes)
+    logger.info("multi-seed run: seeds=%s, mode=%s%s%s", list(seeds), ",".join(modes),
                 "" if cfg.ensemble_bear_vote is None else f", bear vote >= {cfg.ensemble_bear_vote:.0%}",
                 " (inference)" if cfg.inference else "")
 
     seed_results: Dict[int, Dict[str, Any]] = {}
     regimes: Dict[int, pd.DataFrame] = {}
-    mamba_logs: List[pd.DataFrame] = []
-    tunings: List[pd.DataFrame] = []
+    logs: Dict[int, pd.DataFrame] = {}      # 시드별 Mamba 학습 기록
+    tunings: Dict[int, pd.DataFrame] = {}   # (--dynamic) 시드별 후보 검증 기록
     valid_regimes: Dict[int, Optional[pd.DataFrame]] = {}  # (--dynamic) 시드별 검증 구간 국면
     _check_devices(cfg)  # GPU 가 없으면 데이터 처리 전에 실패
     if individual:
@@ -602,6 +721,8 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
         seed_results = _run_seed_jobs(cfg, jobs)
         regimes = {s: r["regimes"] for s, r in seed_results.items()}
         valid_regimes = {s: r.get("dynamic_valid_regimes") for s, r in seed_results.items()}
+        logs = {s: r["mamba_train_log"] for s, r in seed_results.items() if r.get("mamba_train_log") is not None}
+        tunings = {s: r["dynamic_tuning"] for s, r in seed_results.items() if r.get("dynamic_tuning") is not None}
         data = seed_results[seeds[0]]["data"]
     else:
         data, signal_col, X, context = prepare_features(cfg)
@@ -617,19 +738,26 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
                                       for i, s in enumerate(seeds)})
         regimes = {s: r["regimes"] for s, r in fitted.items()}
         valid_regimes = {s: r["valid_regimes"] for s, r in fitted.items()}
-        mamba_logs = [r["mamba_log"] for r in fitted.values() if r["mamba_log"] is not None]
-        tunings = [r["tuning"] for r in fitted.values() if r["tuning"] is not None]
+        logs = {s: r["mamba_log"] for s, r in fitted.items() if r["mamba_log"] is not None}
+        tunings = {s: r["tuning"] for s, r in fitted.items() if r["tuning"] is not None}
 
     result: Dict[str, Any] = {"config": cfg, "seeds": list(seeds), "seed_results": seed_results or None,
                               "seed_regimes": regimes, "seed_valid_regimes": valid_regimes, "data": data,
-                              "seed_performance": None, "ensemble": None, "current_state": None, "performance": None}
+                              "seed_performance": None, "ensemble": None, "best": None, "current_state": None,
+                              "performance": None}
     if individual:
         states = _seed_states(seed_results)
         _save(states, out, "seed_current_state.csv", index=False)
         result["seed_current_state"] = states
 
-    n_states, bear = cfg.n_states, cfg.n_states - 1
-    ens_perf = None
+    n_states = cfg.n_states
+    prefix = "inference_" if cfg.inference else ""
+    seed_strats = {f"seed {s}": r["strategy"] for s, r in seed_results.items() if "strategy" in r}
+    seed_labels = {str(s): state_label(int(r["regime"].iloc[-1]), n_states) for s, r in regimes.items()}
+    all_logs = all_tunings = None  # individual 이 아니면 시드별 기록을 모아 ensemble/ · best/ 에 (아니면 seed_<s>/ 에 있다)
+    if not individual:
+        all_logs = pd.concat(list(logs.values()), ignore_index=True) if logs else None
+        all_tunings = pd.concat(list(tunings.values()), ignore_index=True) if tunings else None
     if ensemble:
         ens_dir = os.path.join(out, "ensemble")
         os.makedirs(ens_dir, exist_ok=True)
@@ -637,48 +765,64 @@ def run_multi_seed(cfg: PipelineConfig) -> Dict[str, Any]:
         current = _current_state(ens, n_states)
         current.update({"seeds": list(seeds), "seed_agreement": float(ens["agreement"].iloc[-1]),
                         "bear_vote": float(ens["bear_vote"].iloc[-1]), "bear_vote_threshold": cfg.ensemble_bear_vote,
-                        "seed_labels": {str(s): state_label(int(r["regime"].iloc[-1]), n_states)
-                                        for s, r in regimes.items()}})
-        ens_out: Dict[str, Any] = {"regimes": ens, "current_state": current}
-        prefix = "inference_" if cfg.inference else ""
+                        "seed_labels": seed_labels})
         _save(ens, ens_dir, f"{prefix}regimes.csv")
-        _save(pd.concat(mamba_logs, ignore_index=True) if mamba_logs else None, ens_dir,
-              f"{prefix}mamba_train_log.csv", index=False)
-        _save(pd.concat(tunings, ignore_index=True) if tunings else None, ens_dir, f"{prefix}dynamic_tuning.csv",
-              index=False)
-        if not individual:  # individual 이면 seed_<s>/ 에 있다
+        _save(all_logs, ens_dir, f"{prefix}mamba_train_log.csv", index=False)
+        _save(all_tunings, ens_dir, f"{prefix}dynamic_tuning.csv", index=False)
+        if not individual:
             vr = [v.assign(seed=s) for s, v in valid_regimes.items() if v is not None]
             _save(pd.concat(vr) if vr else None, ens_dir, f"{prefix}dynamic_valid_regimes.csv")
         _write_json(current, ens_dir, "current_state.json")
-        if not cfg.inference:
-            kw = _strategy_kwargs(cfg, bear)
-            strategy = run_0_1_strategy(ens["regime"], data, delay=cfg.delay, **kw)
-            ens_perf = performance_table(strategy, name="Ensemble strategy")
-            summary = regime_summary(ens["regime"], ens["signal_ret"], n_states)
-            delay_table = delay_robustness_table(ens["regime"], data, cfg.delays, **kw)
-            _save(strategy, ens_dir, "strategy.csv")
-            _save(ens_perf, ens_dir, "performance.csv")
-            _save(summary, ens_dir, "regime_summary.csv", index=False)
-            _save(delay_table, ens_dir, "delay_robustness.csv")
-            ens_out.update(strategy=strategy, performance=ens_perf, regime_summary=summary,
-                           delay_robustness=delay_table)
-            if cfg.plots:
-                others = None
-                if seed_results:
-                    others = {f"seed {s}": r["strategy"] for s, r in seed_results.items()}
-                vote_note = ("" if cfg.ensemble_bear_vote is None
-                             else f", bear if vote >= {cfg.ensemble_bear_vote:.0%}")
-                plotting.plot_regimes_cumret(strategy, bear, os.path.join(ens_dir, "regimes_cumret.png"), others,
-                                             title=f"Seed ensemble ({len(seeds)} seeds{vote_note})",
-                                             label="Ensemble strategy")
-                plotting.plot_delay_robustness(delay_table, os.path.join(ens_dir, "delay_robustness.png"))
-        elif cfg.plots:
-            plotting.plot_inference(ens, data["close"], bear, os.path.join(ens_dir, "inference.png"))
-        result.update(ensemble=ens_out, current_state=current, performance=ens_perf)
+        vote_note = "" if cfg.ensemble_bear_vote is None else f", bear if vote >= {cfg.ensemble_bear_vote:.0%}"
+        result["ensemble"] = {"regimes": ens, "current_state": current,
+                              **_backtest_combined(cfg, data, ens, ens_dir, "Ensemble strategy",
+                                                   f"Seed ensemble ({len(seeds)} seeds{vote_note})", seed_strats)}
         logger.info("ensemble current regime: %s", current)
 
-    if individual and not cfg.inference:
-        table = seed_performance_table(seed_results, ens_perf)
+    if best:
+        best_dir = os.path.join(out, "best")
+        os.makedirs(best_dir, exist_ok=True)
+        scores, column, maximize = seed_selection_scores(cfg, logs, tunings)
+        reg, selection, best_valid = select_seed_regimes(regimes, scores, column, maximize,
+                                                         valid_regimes if cfg.dynamic else None)
+        last = selection.iloc[-1]
+        current = _current_state(reg, n_states)
+        current.update({"seeds": list(seeds), "selected_seed": int(last["selected_seed"])})
+        if cfg.dynamic:  # 고른 시드가 그 재추정에서 고른 후보와 검증 성과 (main 이 jump penalty · lr 로 출력)
+            current["jump_penalty"] = float(last["jump_penalty"])
+            if "mamba_lr" in last.index:
+                current["mamba_lr"] = float(last["mamba_lr"])
+            current.update(valid_start=pd.Timestamp(last["valid_start"]).date().isoformat(),
+                           valid_end=pd.Timestamp(last["valid_end"]).date().isoformat(),
+                           valid_metric=cfg.dynamic_metric, valid_score=float(last["valid_score"]))
+        else:
+            current["valid_loss"] = float(last["valid_loss"])
+        current["seed_labels"] = seed_labels
+        _save(reg, best_dir, f"{prefix}regimes.csv")
+        _save(selection, best_dir, f"{prefix}seed_selection.csv")
+        _save(best_valid, best_dir, f"{prefix}dynamic_valid_regimes.csv")
+        _save(all_logs, best_dir, f"{prefix}mamba_train_log.csv", index=False)
+        _save(all_tunings, best_dir, f"{prefix}dynamic_tuning.csv", index=False)
+        _write_json(current, best_dir, "current_state.json")
+        others = dict(seed_strats)
+        if result["ensemble"] and "strategy" in result["ensemble"]:
+            others["Ensemble strategy"] = result["ensemble"]["strategy"]
+        crit = f"valid {cfg.dynamic_metric}" if cfg.dynamic else "valid loss"
+        result["best"] = {"regimes": reg, "seed_selection": selection, "valid_regimes": best_valid,
+                          "current_state": current,
+                          **_backtest_combined(cfg, data, reg, best_dir, BEST_LABEL,
+                                               f"Best seed per refit by {crit} ({len(seeds)} seeds)", others)}
+        counts = selection["selected_seed"].value_counts()
+        logger.info("best-seed selection (%s) over %d refits: %s", crit, len(selection),
+                    ", ".join(f"seed {s} x{n}" for s, n in counts.items()))
+        logger.info("best-seed current regime: %s", current)
+
+    main_run = result["ensemble"] or result["best"]
+    if main_run:
+        result.update(current_state=main_run["current_state"], performance=main_run.get("performance"))
+    if not cfg.inference and (individual or (ensemble and best)):
+        table = seed_performance_table(seed_results, (result["ensemble"] or {}).get("performance"),
+                                       (result["best"] or {}).get("performance"))
         _save(table, out, "seed_performance.csv")
         result["seed_performance"] = table
     return result
@@ -699,7 +843,7 @@ def _target_cfg(cfg: PipelineConfig, index: int, out_dir: str) -> PipelineConfig
         lw = cfg.separate_loss_weights[target]
     elif len(lw) != n_h:
         lw = lw[index * n_h:(index + 1) * n_h]
-    vote = cfg.ensemble_bear_vote if len(cfg.seed_list) > 1 and cfg.seed_mode != "individual" else None
+    vote = cfg.ensemble_bear_vote if len(cfg.seed_list) > 1 and "ensemble" in cfg.seed_modes else None
     use = tuple(cfg.separate_features.get(target, cfg.use_features))
     jp = float(cfg.separate_jump_penalty.get(target, cfg.jump_penalty))
     return dataclasses.replace(cfg, mamba_targets=(target,), mamba_loss_weights=tuple(lw), use_features=use,
@@ -782,7 +926,8 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
     로 Jump Model 을, --separate-loss-weights 를 주면 타깃마다 그 horizon 별 손실 가중치로 Mamba 를 학습한다.
     상태 순서는 모두 같은 규칙(0 = bull, 마지막 = bear)이라
     날짜마다 Σ 타깃 비중 × (그 타깃의 시드 평균 상태 확률) 로 섞고 argmax 를 국면으로 삼는다
-    (--ensemble-bear-vote 면 비중으로 가중한 bear 표 비율). separate_blends 의 비중마다 blend_<이름>/ 에 저장하고,
+    (--ensemble-bear-vote 면 비중으로 가중한 bear 표 비율). --seed-mode 에 best 가 있으면 시드 평균 대신 그 타깃에서
+    재추정마다 검증 성과가 가장 좋은 시드 하나의 상태 확률을 섞는다. separate_blends 의 비중마다 blend_<이름>/ 에 저장하고,
     타깃 단독(비중 1)과 함께 separate_performance.csv · separate_current_state.csv 로 한 번에 비교한다.
     --dynamic 이고 비중 후보가 2개 이상이면 재추정마다 직전 검증 구간에서 비중을 골라 섞은 결과를 blend_dynamic/ 에
     함께 저장한다 (``dynamic_blend``).
@@ -816,14 +961,17 @@ def run_separate(cfg: PipelineConfig) -> Dict[str, Any]:
                     ",".join(f"{v:g}" for v in tcfg.mamba_loss_weights) or "mean", ",".join(tcfg.use_features) or "all")
         res = run_pipeline(tcfg)
         target_results[t] = res
-        multi = len(tcfg.seed_list) > 1
-        regs = res["seed_regimes"] if multi else {None: res["regimes"]}
-        valids = res["seed_valid_regimes"] if multi else {None: res.get("dynamic_valid_regimes")}
-        for s, reg in regs.items():
-            key = t if s is None else f"{t}_seed{s}"
+        if len(tcfg.seed_list) < 2:
+            regs, valids = {t: res["regimes"]}, {t: res.get("dynamic_valid_regimes")}
+        elif res["best"] is not None:  # --seed-mode best: 타깃마다 재추정별로 고른 시드 하나만 섞는다
+            regs, valids = {f"{t}_best": res["best"]["regimes"]}, {f"{t}_best": res["best"]["valid_regimes"]}
+        else:
+            regs = {f"{t}_seed{s}": reg for s, reg in res["seed_regimes"].items()}
+            valids = {f"{t}_seed{s}": v for s, v in res["seed_valid_regimes"].items()}
+        for key, reg in regs.items():
             members[key], owner[key] = reg, i
-            if valids.get(s) is not None:
-                valid[key] = valids[s]
+            if valids.get(key) is not None:
+                valid[key] = valids[key]
     data = target_results[targets[0]]["data"]
     n_states, bear = cfg.n_states, cfg.n_states - 1
     n_own = [sum(o == i for o in owner.values()) for i in range(len(targets))]
@@ -1030,8 +1178,11 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("여러 시드")
     g.add_argument("--n-seeds", type=int, default=d.n_seeds, help="시드 개수 (--seed, --seed+1, ...)")
     g.add_argument("--seeds", type=_int_list, help="시드 목록 (콤마, --n-seeds 대신)")
-    g.add_argument("--seed-mode", choices=SEED_MODES, default=d.seed_mode,
-                   help="ensemble: 국면 확률 평균으로 백테스트 / individual: 시드별 백테스트 후 성과 평균 / both")
+    g.add_argument("--seed-mode", default=d.seed_mode, metavar="|".join(SEED_MODES),
+                   help="ensemble: 국면 확률 평균으로 백테스트 / individual: 시드별 백테스트 후 성과 평균 / "
+                        "both: individual + ensemble / best: 재추정마다 검증 성과가 가장 좋은 시드 하나로 다음 구간 예측 "
+                        "(--dynamic: 직전 검증 구간 --dynamic-metric, 아니면 mamba 검증 손실). "
+                        "콤마로 여러 개 가능 (예: both,best; 학습은 한 번)")
     g.add_argument("--seed-workers", type=int, default=d.seed_workers,
                    help="동시에 실행할 시드 수 (시드마다 별도 프로세스; GPU 메모리 · CPU 코어에 맞춰 조정)")
     g.add_argument("--seed-devices", type=_str_list, metavar="DEVS",
@@ -1137,6 +1288,7 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
     values["refit_months"] = tuple(values["refit_months"])
     values["delays"] = tuple(values["delays"])
     values["seeds"] = tuple(values["seeds"] or ())
+    values["seed_mode"] = ",".join(_str_list(values["seed_mode"]))
     values["seed_devices"] = tuple(values["seed_devices"] or ())
     values["mamba_horizons"] = tuple(values["mamba_horizons"])
     values["mamba_targets"] = tuple(values["mamba_targets"])
@@ -1210,10 +1362,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for _, row in result.get("separate_current_state", pd.DataFrame()).iterrows():
         print(f"[{row['asof']}] {row['name']}: {row['label']} (bear 확률 {row['prob_bear']:.1%}, "
               f"{row['days_in_regime']}일째)")
-    cur = result["current_state"]
-    if cur and "separate_current_state" not in result:
-        name =f"앙상블({len(cur['seeds'])}개 시드) 국면" if "seeds" in cur else "현재 국면"
-        agree = f", 시드 일치 {cur['seed_agreement']:.0%}" if "seed_agreement" in cur else ""
+    currents = [result["current_state"]]
+    if result.get("best") and result["best"]["current_state"] is not currents[0]:  # ensemble,best: 둘 다 출력
+        currents.append(result["best"]["current_state"])
+    for cur in currents:
+        if not cur or "separate_current_state" in result:
+            continue
+        if "selected_seed" in cur:
+            name = f"검증 최고 시드({len(cur['seeds'])}개 중) 국면"
+            agree = f", seed {cur['selected_seed']}"
+            if "valid_loss" in cur:
+                agree += f" (Mamba 검증 손실 {cur['valid_loss']:.4f})"
+        else:
+            name = f"앙상블({len(cur['seeds'])}개 시드) 국면" if "seeds" in cur else "현재 국면"
+            agree = f", 시드 일치 {cur['seed_agreement']:.0%}" if "seed_agreement" in cur else ""
         if cur.get("bear_vote_threshold") is not None:
             agree += f", bear 표 {cur['bear_vote']:.0%} (기준 {cur['bear_vote_threshold']:.0%})"
         if "valid_score" in cur:

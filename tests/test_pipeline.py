@@ -875,6 +875,34 @@ def test_dynamic_multi_seed(files, tmp_path):
     pd.testing.assert_frame_equal(tun[tun["seed"] == 4].drop(columns="seed").reset_index(drop=True), seed4)
 
 
+def test_dynamic_best_seed(files, tmp_path):
+    """--seed-mode best (jm): 재추정마다 각 시드가 고른 후보의 직전 검증 구간 Sharpe 가 가장 큰 시드 하나로 다음
+    구간을 예측한다. 고른 시드의 테스트 구간 국면은 그 시드 실행의 국면 그대로다."""
+    kw = dict(input=files["asset"], seeds=(1, 4, 6), plots=False, dynamic=True, dynamic_jump_penalty=(5.0, 50.0),
+              **PIPE_FAST)
+    res = run_pipeline.run_pipeline(out_dir=str(tmp_path / "ib"), seed_mode="individual,best", **kw)
+    best = res["best"]
+    sel = best["seed_selection"]
+    score = pd.DataFrame({s: r["dynamic_tuning"][r["dynamic_tuning"]["selected"]].set_index("refit_date")["score"]
+                          for s, r in res["seed_results"].items()}).loc[sel.index]
+    assert list(sel["selected_seed"]) == [score.columns[i] for i in np.argmax(score.to_numpy(), axis=1)]
+    for d, row in sel.iterrows():
+        seed_reg = res["seed_regimes"][row["selected_seed"]]
+        seg = seed_reg[seed_reg["refit_date"] == d]
+        np.testing.assert_allclose(best["regimes"].loc[seg.index, "prob_1"], seg["prob_1"])
+        tun = res["seed_results"][row["selected_seed"]]["dynamic_tuning"]
+        assert row["jump_penalty"] == tun.loc[tun["selected"] & (tun["refit_date"] == d), "jump_penalty"].iloc[0]
+    assert res["current_state"]["selected_seed"] == sel["selected_seed"].iloc[-1]
+    table = res["seed_performance"]
+    assert {"seed_1", "mean", "best", "Buy & Hold"} <= set(table.index) and "ensemble" not in table.index
+    assert (tmp_path / "ib" / "best" / "dynamic_valid_regimes.csv").exists()
+    # best 만 (개별 실행 없이) 돌려도 같은 결과, 시드별 검증 기록은 best/ 에 모은다
+    only = run_pipeline.run_pipeline(out_dir=str(tmp_path / "b"), seed_mode="best", **kw)
+    pd.testing.assert_frame_equal(only["best"]["regimes"], best["regimes"])
+    assert sorted(pd.read_csv(tmp_path / "b" / "best" / "dynamic_tuning.csv")["seed"].unique()) == [1, 4, 6]
+    assert not (tmp_path / "b" / "seed_1").exists() and only["seed_performance"] is None
+
+
 def test_cli_dynamic(files, tmp_path):
     base = [files["asset"], "--discrete", "--train-window", "400", "--min-train", "250", "--n-init", "2",
             "--delays", "1", "--no-plots", "-q"]
