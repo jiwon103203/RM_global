@@ -51,6 +51,7 @@ class PipelineConfig:
     seeds: Tuple[int, ...] = ()
     n_seeds: int = 1
     seed_mode: str = "both"                # ensemble | individual | both | best (콤마로 여러 개, 예: "ensemble,best")
+    best_k: int = 1                        # best: 재추정마다 고를 검증 상위 시드 수 (2 이상이면 그 시드들의 확률 평균)
     ensemble_bear_vote: Optional[float] = None   # 앙상블: bear 표 비율이 이 값 이상이면 bear (기본: 확률 평균 argmax)
     seed_workers: int = 1                  # 동시에 실행할 시드 수 (시드마다 별도 프로세스)
     seed_devices: Tuple[str, ...] = ()     # (mamba) 시드를 돌아가며 배정할 GPU 목록, 예: ("cuda:0", "cuda:1")
@@ -133,6 +134,13 @@ class PipelineConfig:
             if part:
                 modes.update(("individual", "ensemble") if part == "both" else (part,))
         return tuple(m for m in ("individual", "ensemble", "best") if m in modes)
+
+    @property
+    def seed_vote(self) -> bool:
+        """시드 여러 개의 국면 확률을 평균하는 모드가 있는가 (ensemble, 또는 best 의 상위 best_k >= 2 개 시드):
+        --ensemble-bear-vote 를 이 평균에 쓴다."""
+        modes = self.seed_modes
+        return "ensemble" in modes or ("best" in modes and self.best_k > 1)
 
     @property
     def separate_blends(self) -> Tuple[Tuple[float, ...], ...]:
@@ -318,12 +326,20 @@ class PipelineConfig:
         if "best" in self.seed_modes and not (self.dynamic or self.encoder == "mamba"):
             raise ValueError("--seed-mode best 는 시드를 검증 성과로 고르므로 --dynamic (직전 검증 구간의 "
                              "--dynamic-metric) 또는 --encoder mamba (Mamba 검증 손실) 가 필요합니다")
+        if self.best_k < 1:
+            raise ValueError("--best-k 는 1 이상이어야 합니다")
+        if self.best_k > 1:
+            if "best" not in self.seed_modes:
+                raise ValueError("--best-k 는 --seed-mode best 에서만 쓸 수 있습니다")
+            if self.best_k >= len(self.seed_list):
+                raise ValueError(f"--best-k ({self.best_k}) 는 시드 수({len(self.seed_list)})보다 작아야 합니다 "
+                                 "(시드를 모두 고르면 ensemble 과 같습니다)")
         if self.ensemble_bear_vote is not None:
             if not 0.0 < self.ensemble_bear_vote <= 1.0:
                 raise ValueError("--ensemble-bear-vote 는 0 초과 1 이하의 비율이어야 합니다 (예: 0.4 = 40%)")
-            if not self.separate and (len(self.seed_list) < 2 or "ensemble" not in self.seed_modes):
-                raise ValueError("--ensemble-bear-vote 는 시드 2개 이상의 ensemble/both 실행 또는 --separate 에서만 "
-                                 "쓸 수 있습니다")
+            if not self.separate and (len(self.seed_list) < 2 or not self.seed_vote):
+                raise ValueError("--ensemble-bear-vote 는 시드 2개 이상의 ensemble/both 실행, --seed-mode best "
+                                 "--best-k 2 이상, 또는 --separate 에서만 쓸 수 있습니다")
         if self.delay < 0 or any(d < 0 for d in self.delays):
             raise ValueError("delay 는 0 이상이어야 합니다")
         return self

@@ -903,6 +903,47 @@ def test_dynamic_best_seed(files, tmp_path):
     assert not (tmp_path / "b" / "seed_1").exists() and only["seed_performance"] is None
 
 
+def test_dynamic_best_top_k_seeds(files, tmp_path):
+    """--seed-mode best --best-k 2: 재추정마다 직전 검증 구간 Sharpe 상위 두 시드의 상태 확률을 평균한 국면으로 다음
+    구간을 예측한다 (--ensemble-bear-vote 는 고른 두 시드의 bear 표 비율)."""
+    seeds = (1, 4, 6)
+    kw = dict(input=files["asset"], seeds=seeds, plots=False, dynamic=True, dynamic_jump_penalty=(5.0, 50.0),
+              **PIPE_FAST)
+    res = run_pipeline.run_pipeline(out_dir=str(tmp_path / "ib"), seed_mode="individual,best", best_k=2,
+                                    ensemble_bear_vote=0.5, **kw)
+    best, regs = res["best"], res["seed_regimes"]
+    sel = best["seed_selection"]
+    score = pd.DataFrame({s: r["dynamic_tuning"][r["dynamic_tuning"]["selected"]].set_index("refit_date")["score"]
+                          for s, r in res["seed_results"].items()})
+    assert sel.index.nunique() == len(pd.unique(regs[1]["refit_date"]))
+    for d, g in sel.groupby(level=0):
+        top = sorted(seeds, key=lambda s: -score.at[d, s])[:2]  # 같은 점수면 앞 시드
+        assert list(g["rank"]) == [1, 2] and list(g["selected_seed"]) == top
+        np.testing.assert_allclose(g["valid_score"], score.loc[d, top])
+        seg = [regs[s][regs[s]["refit_date"] == d] for s in top]
+        out = best["regimes"].loc[seg[0].index]
+        np.testing.assert_allclose(out["prob_1"], (seg[0]["prob_1"] + seg[1]["prob_1"]) / 2)
+        either_bear = (seg[0]["regime"] == 1) | (seg[1]["regime"] == 1)
+        assert (out["regime"] == either_bear.astype(int)).all()  # 두 시드 중 하나만 bear 여도 bear
+        assert (out["selected_seeds"] == ",".join(map(str, top))).all()
+    assert list(best["regimes"].index) == list(regs[1].index)
+    cur = res["current_state"]
+    last = sel.loc[sel.index == sel.index[-1]]
+    assert cur["best_k"] == 2 and cur["selected_seeds"] == list(last["selected_seed"])
+    assert cur["jump_penalty"] == list(last["jump_penalty"]) and cur["bear_vote_threshold"] == 0.5
+    assert cur["valid_score"] == pytest.approx(list(last["valid_score"])) and "selected_seed" not in cur
+    assert len(best["slots"]) == 2 and len(best["valid_slots"]) == 2
+    table = res["seed_performance"]
+    assert {"seed_1", "mean", "best", "Buy & Hold"} <= set(table.index)
+    vr = pd.read_csv(tmp_path / "ib" / "best" / "dynamic_valid_regimes.csv", parse_dates=["date", "refit_date"])
+    assert (vr["date"] < vr["refit_date"]).all() and {"selected_seeds", "regime_rank2"} <= set(vr.columns)
+    # best 만 (개별 실행 없이) 돌려도 같은 결과
+    only = run_pipeline.run_pipeline(out_dir=str(tmp_path / "b"), seed_mode="best", best_k=2, ensemble_bear_vote=0.5,
+                                     **kw)
+    pd.testing.assert_frame_equal(only["best"]["regimes"], best["regimes"])
+    pd.testing.assert_frame_equal(only["best"]["seed_selection"], sel)
+
+
 def test_cli_dynamic(files, tmp_path):
     base = [files["asset"], "--discrete", "--train-window", "400", "--min-train", "250", "--n-init", "2",
             "--delays", "1", "--no-plots", "-q"]

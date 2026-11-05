@@ -822,9 +822,10 @@ def test_select_seed_regimes():
     loss = {0: _scores(refits, [0.50, 0.90, 0.70]),
             3: _scores(refits, [0.60, 0.40, 0.70]),       # 3번째 재추정은 0 과 동률 → 앞 시드 0
             5: _scores(refits, [np.nan, 0.80, 0.75])}    # NaN 은 고르지 않는다
-    reg, sel, valid = run_pipeline.select_seed_regimes(regs, loss)
-    assert valid is None
-    assert list(sel["selected_seed"]) == [0, 3, 0]
+    out = run_pipeline.select_seed_regimes(regs, loss)
+    reg, sel, valid = out["regimes"], out["selection"], out["valid_regimes"]
+    assert valid is None and out["valid_slots"] is None and len(out["slots"]) == 1
+    assert list(sel["selected_seed"]) == [0, 3, 0] and list(sel["rank"]) == [1, 1, 1]
     np.testing.assert_allclose(sel["valid_loss"], [0.50, 0.40, 0.70])
     assert {"valid_loss_seed0", "valid_loss_seed3", "valid_loss_seed5"} <= set(sel.columns)
     assert sel.index.name == "refit_date" and list(sel.index) == list(refits)
@@ -844,12 +845,54 @@ def test_select_seed_regimes():
              for s, v, jp in [(0, [0.2, 1.5, 0.0], [5.0, 50.0, 5.0]), (3, [0.9, 1.5, -0.3], [50.0, 5.0, 5.0]),
                               (5, [0.1, 0.4, np.nan], [5.0, 5.0, 50.0])]}
     vregs = {s: r.assign(refit_date=r["refit_date"]) for s, r in regs.items()}  # 검증 구간 국면 대용
-    reg, sel, valid = run_pipeline.select_seed_regimes(regs, score, "valid_score", maximize=True,
-                                                       valid_regimes=vregs)
+    out = run_pipeline.select_seed_regimes(regs, score, "valid_score", maximize=True, valid_regimes=vregs)
+    reg, sel, valid = out["regimes"], out["selection"], out["valid_regimes"]
     assert list(sel["selected_seed"]) == [3, 0, 0]
     np.testing.assert_allclose(sel["jump_penalty"], [50.0, 50.0, 5.0])  # 고른 시드가 고른 jump penalty
     assert list(valid["selected_seed"]) == [3, 3, 3, 0, 0, 0, 0, 0]
     np.testing.assert_allclose(valid["prob_1"], [0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.6, 0.6])
+
+
+def test_select_seed_regimes_top_k():
+    """k >= 2: 재추정마다 점수 상위 k개 시드의 상태 확률을 평균한다 (같은 점수면 앞 시드, NaN 은 맨 뒤)."""
+    regs = {0: _seg_reg([0.9, 0.8, 0.7, 0.1, 0.2, 0.3, 0.6, 0.6]),
+            3: _seg_reg([0.1, 0.2, 0.3, 0.9, 0.8, 0.7, 0.4, 0.4]),
+            5: _seg_reg([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.9, 0.9]),
+            7: _seg_reg([0.3, 0.3, 0.1, 0.6, 0.6, 0.6, 0.0, 0.0])}
+    refits = pd.DatetimeIndex(pd.unique(regs[0]["refit_date"]))
+    loss = {0: _scores(refits, [0.50, 0.90, 0.70]),
+            3: _scores(refits, [0.60, 0.40, 0.70]),       # 3번째: 0 과 동률 → 0, 3 순
+            5: _scores(refits, [np.nan, 0.80, 0.75]),
+            7: _scores(refits, [0.55, np.nan, 0.10])}
+    out = run_pipeline.select_seed_regimes(regs, loss, k=2)
+    reg, sel = out["regimes"], out["selection"]
+    # 선택표: 재추정일 × 순위
+    assert list(sel["rank"]) == [1, 2] * 3
+    assert list(sel["selected_seed"]) == [0, 7, 3, 5, 7, 0]
+    np.testing.assert_allclose(sel["valid_loss"], [0.50, 0.55, 0.40, 0.80, 0.10, 0.70])
+    assert list(sel.index) == list(refits.repeat(2)) and "valid_loss_seed5" in sel.columns
+    # 국면표: 고른 두 시드의 확률 평균 (argmax), 순위별 국면 · 모든 시드의 국면
+    np.testing.assert_allclose(reg["prob_1"], [0.6, 0.55, 0.4, 0.7, 0.65, 0.6, 0.3, 0.3])
+    assert list(reg["regime"]) == [1, 1, 0, 1, 1, 1, 0, 0]
+    assert list(reg["selected_seeds"]) == ["0,7"] * 3 + ["3,5"] * 3 + ["7,0"] * 2
+    np.testing.assert_allclose(reg["agreement"], 0.5)  # 고른 두 시드 중 한 시드만 앙상블 국면과 같다
+    assert list(reg["regime_rank1"]) == [1, 1, 1, 1, 1, 1, 0, 0]
+    assert list(reg["regime_seed5"]) == list(regs[5]["regime"]) and list(reg.index) == list(regs[0].index)
+    assert (reg["refit_date"] == regs[0]["refit_date"]).all() and "signal_ret" in reg.columns
+    # 순위별 칸 (--separate 에서 시드 대신 섞는다)
+    assert len(out["slots"]) == 2 and out["valid_slots"] is None
+    assert list(out["slots"][1]["selected_seed"]) == [7, 7, 7, 5, 5, 5, 0, 0]
+    # bear 표: 두 시드 중 한 시드만 bear 여도 bear
+    voted = run_pipeline.select_seed_regimes(regs, loss, k=2, bear_vote=0.5)["regimes"]
+    assert list(voted["regime"]) == [1] * 8
+    np.testing.assert_allclose(voted["bear_vote"], 0.5)
+    # 검증 구간 국면도 재추정마다 같은 시드로 평균 (재추정끼리 날짜가 겹쳐도 된다)
+    vregs = {s: pd.concat([r.iloc[:3].assign(refit_date=d) for d in refits]) for s, r in regs.items()}
+    valid = run_pipeline.select_seed_regimes(regs, loss, k=2, valid_regimes=vregs)["valid_regimes"]
+    assert len(valid) == 9 and list(valid["selected_seeds"]) == ["0,7"] * 3 + ["3,5"] * 3 + ["7,0"] * 3
+    np.testing.assert_allclose(valid["prob_1"], [0.6, 0.55, 0.4, 0.3, 0.35, 0.4, 0.6, 0.55, 0.4])
+    with pytest.raises(ValueError, match="k=5"):
+        run_pipeline.select_seed_regimes(regs, loss, k=5)
 
 
 def test_seed_mode_config():
@@ -873,6 +916,20 @@ def test_seed_mode_config():
     run_pipeline._seed_cfg(dyn, 1, "x").validate()
     with pytest.raises(ValueError, match="2개 이상"):
         dataclasses.replace(dyn, seed_mode="both").validate()
+    # --best-k: best 에서만, 시드 수보다 작게. 2 이상이면 상위 시드 평균에 --ensemble-bear-vote 를 쓸 수 있다
+    args = run_pipeline.build_parser().parse_args(["d.csv", "--n-seeds", "6", "--dynamic", "--seed-mode", "best",
+                                                   "--best-k", "5", "--ensemble-bear-vote", "0.4"])
+    top = run_pipeline.config_from_args(args).validate()
+    assert top.best_k == 5 and top.seed_vote and top.ensemble_bear_vote == 0.4
+    assert run_pipeline._seed_cfg(top, 1, "x").validate().best_k == 1
+    with pytest.raises(ValueError, match="best-k"):
+        PipelineConfig(input="d.csv", encoder="mamba", n_seeds=6, seed_mode="both", best_k=5).validate()
+    with pytest.raises(ValueError, match="시드 수"):
+        dataclasses.replace(top, n_seeds=5).validate()
+    with pytest.raises(ValueError, match="best-k"):
+        dataclasses.replace(top, best_k=0, ensemble_bear_vote=None).validate()
+    with pytest.raises(ValueError, match="ensemble-bear-vote"):
+        dataclasses.replace(top, best_k=1).validate()
 
 
 def test_cli_mamba_best_seed(cpu_mamba, asset_csv, tmp_path):
@@ -917,6 +974,37 @@ def test_cli_mamba_best_seed(cpu_mamba, asset_csv, tmp_path):
                               *MAMBA_ARGS]) == 0
     table = pd.read_csv(eb / "seed_performance.csv", index_col=0)
     assert list(table.index[:2]) == ["ensemble", "best"] and "Buy & Hold" in table.index
+
+
+def test_cli_mamba_best_top_k_seeds(cpu_mamba, asset_csv, tmp_path, capsys):
+    """--best-k 2 (--dynamic 없음): 재추정마다 Mamba 검증 손실이 가장 낮은 두 시드의 상태 확률을 평균한다."""
+    out = tmp_path / "top"
+    assert run_pipeline.main([asset_csv, "--out", str(out), "--n-seeds", "3", "--seed-mode", "both,best",
+                              "--best-k", "2", *MAMBA_ARGS]) == 0
+    sel = pd.read_csv(out / "best" / "seed_selection.csv", index_col=0, parse_dates=True)
+    loss = pd.DataFrame({s: pd.read_csv(out / f"seed_{s}" / "mamba_train_log.csv", parse_dates=["refit_date"])
+                         .set_index("refit_date")["valid_loss"] for s in range(3)})
+    reg = pd.read_csv(out / "best" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+    seed_reg = {s: pd.read_csv(out / f"seed_{s}" / "regimes.csv", index_col=0, parse_dates=["date", "refit_date"])
+                for s in range(3)}
+    for d, g in sel.groupby(level=0):
+        top = [int(s) for s in loss.loc[d].sort_values(kind="stable").index[:2]]
+        assert list(g["rank"]) == [1, 2] and list(g["selected_seed"]) == top
+        np.testing.assert_allclose(g["valid_loss"], loss.loc[d, top])
+        rows = reg["refit_date"] == d
+        mean = (seed_reg[top[0]].loc[reg.index[rows], "prob_1"] + seed_reg[top[1]].loc[reg.index[rows], "prob_1"]) / 2
+        np.testing.assert_allclose(reg.loc[rows, "prob_1"], mean)
+        assert (reg.loc[rows, "selected_seeds"] == f"{top[0]},{top[1]}").all()
+    assert {"agreement", "bear_vote", "regime_rank1", "regime_rank2", "regime_seed0"} <= set(reg.columns)
+    with open(out / "best" / "current_state.json", encoding="utf-8") as f:
+        cur = json.load(f)
+    assert cur["best_k"] == 2 and cur["selected_seeds"] == list(sel["selected_seed"].iloc[-2:])
+    assert cur["valid_loss"] == pytest.approx(list(sel["valid_loss"].iloc[-2:]))
+    assert "best" in pd.read_csv(out / "seed_performance.csv", index_col=0).index
+    assert "검증 상위 2개 시드(3개 중) 국면" in capsys.readouterr().out
+    # 시드를 모두 고르면 ensemble 과 같다
+    assert run_pipeline.main([asset_csv, "--out", str(tmp_path / "bad"), "--n-seeds", "3", "--seed-mode", "best",
+                              "--best-k", "3", *MAMBA_ARGS]) == 1
 
 
 def test_cli_mamba_best_seed_inference(cpu_mamba, asset_csv, tmp_path):
@@ -980,3 +1068,19 @@ def test_cli_mamba_separate_dynamic_blend_best_seed(cpu_mamba, asset_csv, tmp_pa
     assert not any(c.startswith("regime_return_seed") for c in blend.columns)
     dyn = pd.read_csv(out / "blend_dynamic" / "inference_regimes.csv", index_col=0)
     assert {"regime_return_best", "w_return", "w_mdd"} <= set(dyn.columns)
+
+
+def test_cli_mamba_separate_best_top_k_seeds(cpu_mamba, asset_csv, tmp_path):
+    """--separate + --best-k 2: 타깃마다 상위 두 시드의 확률을 섞는다 (타깃 비중을 2 로 나눠 시드별로)."""
+    out = tmp_path / "septop"
+    assert run_pipeline.main([asset_csv, "--out", str(out), *BLEND_ARGS, "--n-seeds", "3", "--seed-mode", "best",
+                              "--best-k", "2", "--inference"]) == 0
+    best = {t: pd.read_csv(out / f"target_{t}" / "best" / "inference_regimes.csv", index_col=0, parse_dates=True)
+            for t in ("return", "mdd")}
+    assert all(best[t]["selected_seeds"].str.count(",").eq(1).all() for t in best)
+    blend = pd.read_csv(out / "blend_return0.5_mdd0.5" / "inference_regimes.csv", index_col=0, parse_dates=True)
+    np.testing.assert_allclose(blend["prob_1"], 0.5 * best["return"].loc[blend.index, "prob_1"]
+                               + 0.5 * best["mdd"].loc[blend.index, "prob_1"])
+    assert {"regime_return_best1", "regime_return_best2", "regime_mdd_best2"} <= set(blend.columns)
+    dyn = pd.read_csv(out / "blend_dynamic" / "inference_regimes.csv", index_col=0)
+    assert {"regime_mdd_best1", "w_return", "w_mdd"} <= set(dyn.columns)
