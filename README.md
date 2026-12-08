@@ -228,6 +228,22 @@ python run_dual_regime.py universe.csv --regimes-from out_dual --out out_dual_ta
 | `current_state.json`, `run_config.json` | 마지막 신호일의 글로벌 · 자산 국면, BMDA/BMGA, BMDA-BMGA · BMDA-SP500 목표 비중 (다음 거래일 적용), 실행 설정 |
 
 국면별 성과(`performance_by_regime.csv`)는 해당 국면 적용일만 이어 붙여 계산하므로 국면이 바뀌는 날의 거래비용이 그 국면에 들어갑니다 (예: 0/1 RiskFree-SP500 의 bear 구간 초과수익이 0 보다 약간 낮음).
+`returns_by_*_regime.csv` 는 적용일(신호 다음 거래일)의 총수익률 기준 연율 평균 · 변동성입니다. 급락 뒤에야 bear 로 바뀌면 그 뒤 반등일이 bear 에 들어가므로 bear 평균이 bull 보다 높게 나올 수 있습니다 (bear 변동성은 여전히 높음).
+
+### 실데이터 예시 (무료 데이터, `--encoder none`, CPU)
+
+`scripts/download_dual_regime_data.py` (long 프리셋, 2026-12-07 까지) → `run_dual_regime.py universe.csv --encoder none --asset-workers 4` (논문 기본값, 4코어에서 약 90분). 금 데이터 때문에 표본 밖 구간은 2005-01 ~ 2026-12 입니다.
+
+| 전략 (10bp) | 초과수익 | Sharpe | MDD | turnover/일 |
+|---|---|---|---|---|
+| SP500 Buy-and-Hold | 10.1% | 0.53 | -55.3% | 0 |
+| 75/25 Benchmark | 6.9% | 0.50 | -42.9% | 0.005 |
+| 0/1 RiskFree-SP500 | 2.9% | 0.30 | -20.0% | 0.069 |
+| 0/1 Gold-SP500 | 7.0% | 0.43 | -33.4% | 0.069 |
+| 0/1 BMDA-SP500 | 2.1% | 0.19 | -22.8% | 0.121 |
+| 0/1 BMDA-BMGA | 0.7% | 0.07 | -24.7% | 0.141 |
+
+글로벌 국면 예측 정확도(사후 기준 대비)는 90%, 글로벌 bear 는 34% · 연 8.7회 전환입니다. 낙폭은 크게 줄지만 2010 년 이후 V자 반등에서 늦게 복귀하고 거래비용(0/1 RiskFree-SP500 연 1.7%p)이 커서 수익 · Sharpe 는 Buy-and-Hold 보다 낮습니다 (`tc_sensitivity.csv`: 0bp 에서 BMDA-SP500 Sharpe 0.46). Jump Model 만 쓴 결과이므로 Mamba 인코더(`--encoder mamba`, GPU) · 다중 시드 결과와는 다릅니다.
 
 ## 인과성 규칙 (`tests/`에서 검증)
 
