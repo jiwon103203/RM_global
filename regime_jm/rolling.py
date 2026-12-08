@@ -126,6 +126,28 @@ class WindowPreprocessor:
         return self.scaler.transform(self.clipper.transform(X))
 
 
+def switching_regimes(proba, threshold: Optional[float] = None) -> np.ndarray:
+    """상태 확률 → 국면. threshold 가 없으면 argmax, 있으면 지금 국면이 아닌 상태의 확률이 threshold 를 넘을 때만 전환한다.
+
+    dual-regime 논문의 switching threshold (0.7): bull → bear, bear → bull 전환은 다른 상태의 예측 확률이 0.7 을
+    넘을 때만 일어나 잦은 전환을 줄인다. 첫 행은 argmax 로 시작하고, t 행의 국면은 t 행까지의 확률만 쓴다 (인과적).
+    """
+    P = np.asarray(proba, dtype=float)
+    if P.ndim != 2:
+        raise ValueError("proba 는 (날짜, 상태) 2차원이어야 합니다")
+    best = P.argmax(axis=1)
+    if threshold is None or len(P) == 0:
+        return best
+    out = np.empty(len(P), dtype=int)
+    cur = int(best[0])
+    for t in range(len(P)):
+        k = int(best[t])
+        if k != cur and P[t, k] > threshold:
+            cur = k
+        out[t] = cur
+    return out
+
+
 def _inner_jm(model) -> JumpModel:
     return getattr(model, "jm_ins", model)
 
@@ -206,7 +228,8 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
                    refit_months: Sequence[int] = (1, 7), start=None, end=None, clip_mul: float = 3.0,
                    grid_size: float = 0.05, n_init: int = 10, random_state: int = 0,
                    encoder: Optional[Callable[..., pd.DataFrame]] = None,
-                   center_distance: bool = False, tuner: Optional[Callable[..., dict]] = None) -> RollingJMResult:
+                   center_distance: bool = False, tuner: Optional[Callable[..., dict]] = None,
+                   reference_labels: bool = False) -> RollingJMResult:
     """6개월 재추정 + 온라인 추론으로 날짜별 국면을 만든다 (모듈 docstring 참고).
 
     Args:
@@ -221,6 +244,10 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
             pos 이전 행으로만 골라야 한다. ``fit(X_fit, y_fit, X_new, jump_penalty)`` 는 X_fit 으로 적합한 모델
             (같은 model · 전처리 설정) 의 X_new 온라인 상태 확률이다. 인코더 설정(learning rate)은 tuner 가 직접 바꾸고,
             돌려준 값은 refit_params 에 열로 남는다. ``tuner.feasible(index, pos)`` 가 False 인 재추정 시점은 건너뛴다.
+        reference_labels: True 면 regimes 에 사후(ex-post) 기준 국면 ``ref_regime`` 을 붙인다: 재추정마다
+            [학습창 + 구간] 전체(인코더가 있으면 그 hidden 벡터)에 같은 설정 · jump penalty 의 모델을 in-sample 로
+            적합한 구간 행의 label. 구간 이후 데이터까지 보는 비인과적 값이라 온라인 국면의 정확도 평가에만 쓴다
+            (dual-regime 논문 Exhibit 11 의 "SJM-implied labels" 에 해당).
     """
     if train_window < min_train:
         raise ValueError("train_window 는 min_train 이상이어야 합니다")
@@ -272,6 +299,10 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
         seg["refit_date"] = d
         if center_distance:
             seg = seg.join(center_distances(m, prep, X_seg))
+        if reference_labels:
+            ref, _ = fit_window(pd.concat([X_tr, X_seg]), y.iloc[lo:seg_end], clip_mul=clip_mul,
+                                **{**model_kwargs, "jump_penalty": chosen.get("jump_penalty", jump_penalty)})
+            seg["ref_regime"] = np.asarray(_inner_jm(ref).labels_)[len(X_tr):].astype(int)
         regime_parts.append(seg)
 
         params = window_params(m, prep, X_tr, n_states)

@@ -3,8 +3,9 @@
 모든 피처는 t일까지의 수익률만 쓰는 EWM / trailing rolling 통계라서 인과적이다.
 
 피처 세트 (hl = EWM halflife, w = rolling window, 기본 5·20·60일)
-    paper    논문 Table 2: DD-log_10, sortino_20, sortino_60
-    example  ret_hl(EWM 평균), DD-log_hl(EWM downside deviation 의 로그), sortino_hl          (9개)
+    paper       논문 Table 2: DD-log_10, sortino_20, sortino_60
+    example     ret_hl(EWM 평균), DD-log_hl(EWM downside deviation 의 로그), sortino_hl          (9개)
+    minimalist  Luo & Mulvey (2026) dual-regime 의 minimalist 세트: ret · DD-log · sortino × hl 1·5·10·21 (12개)
     extra    ret_hl, sortino_hl, DD_hl, std_w, var_w, mad_w, rms_w, vol-log_hl, vol-chg_hl   (27개)
     none     내장 피처 없음 (--extra-features 만 사용)
 
@@ -25,7 +26,8 @@ logger = logging.getLogger(__name__)
 
 EPS = 1e-8
 HALFLIFES = (5, 20, 60)
-FEATURE_SETS = ("paper", "example", "extra", "none")
+MINIMALIST_HALFLIFES = (1, 5, 10, 21)  # dual-regime 논문 Exhibit 4 의 half-life
+FEATURE_SETS = ("paper", "example", "extra", "minimalist", "none")
 
 # 계열 → 변수 유형 (weights.py 에서 가중 비중을 묶을 때 사용)
 FAMILY_CATEGORY = {
@@ -115,7 +117,14 @@ def extra_features(ret: pd.Series, halflifes: Sequence[int] = HALFLIFES) -> pd.D
     return pd.DataFrame(feats, index=ret.index)
 
 
-_BUILDERS = {"paper": paper_features, "example": example_features, "extra": extra_features}
+def minimalist_features(ret: pd.Series, halflifes: Sequence[int] = MINIMALIST_HALFLIFES) -> pd.DataFrame:
+    """dual-regime 논문(Luo & Mulvey, 2026) Exhibit 4 의 minimalist 세트: 평균 수익률 · downside deviation · Sortino 를
+    half-life 1·5·10·21 일로 지수평활한 12개 피처. downside deviation 은 example 세트와 같이 로그를 취한다 (``DD-log``)."""
+    return example_features(ret, halflifes)
+
+
+_BUILDERS = {"paper": paper_features, "example": example_features, "extra": extra_features,
+             "minimalist": minimalist_features}
 
 
 # ---------------------------------------------------------------------------

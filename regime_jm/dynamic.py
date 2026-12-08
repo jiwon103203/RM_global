@@ -2,10 +2,12 @@
 
 ``rolling.run_rolling_jm`` 의 ``tuner`` 로 호출되며, 테스트 구간 [d, 다음 재추정) 을 맡을 재추정 시점 d 마다
   1. 검증 구간 V = [d - ``dynamic_valid_months`` 개월, d) 의 거래일 (기본 6개월 = 1·7월 재추정이면 직전 반기).
-     검증용 학습창은 V 시작 직전 최대 ``train_window`` 행이며, ``min_train`` 행보다 적거나 V 가 너무 짧은 재추정
-     시점은 건너뛴다 (그래서 첫 테스트 구간이 일반 실행보다 늦게 시작한다).
+     검증용 학습창은 V 시작 직전 최대 ``dynamic_train_window`` (기본 ``train_window``) 행이며, ``min_train`` 행보다
+     적거나 V 가 너무 짧은 재추정 시점은 건너뛴다 (그래서 첫 테스트 구간이 일반 실행보다 늦게 시작한다).
+     dual-regime 논문(Algorithm 2)이면 검증용 학습창 8년 · V 2년 · 본 학습창 10년(= 8년 + V)이다.
   2. 후보 (learning rate × jump penalty) 마다 검증용 학습창으로 학습하고 V 를 온라인 추론해, 같은 설정
      (delay · 거래비용 · 현금 비중 · backtest_ret) 의 0/1 전략을 V 에서 백테스트한 뒤 ``dynamic_metric`` 을 잰다.
+     V 의 국면은 ``switch_threshold`` 가 있으면 그 전환 기준(``rolling.switching_regimes``), 없으면 argmax 이다.
      Mamba 는 learning rate 후보마다 한 번만 학습하고, jump penalty 후보는 그 hidden 벡터로 Jump Model 만 다시 적합한다.
   3. 지표가 가장 큰 후보(같으면 후보 목록 앞쪽, lr → jump penalty 순)를 골라 d 직전 학습창 전체(V 포함)로 다시
      학습하고 테스트 구간을 추론한다. 고른 learning rate 는 본 학습 인코더에 설정한다.
@@ -24,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from .backtest import performance_metrics, run_0_1_strategy
+from .rolling import switching_regimes
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +104,7 @@ class DynamicTuner:
         c = self.cfg
         d = X.index[pos]
         v = self.valid_start(X.index, pos)
-        vlo = max(0, v - c.train_window)
+        vlo = max(0, v - (c.dynamic_train_window or c.train_window))
         y_fit = y.iloc[vlo:v]
         base = {"refit_date": d, "valid_start": X.index[v], "valid_end": X.index[pos - 1], "n_valid": pos - v,
                 "n_valid_train": v - vlo}
@@ -120,7 +123,8 @@ class DynamicTuner:
                 self.mamba_logs.append(log)
             for jp in self.jump_penalties:
                 proba = fit(H_fit, y_fit, H_val, jp)
-                regime = pd.Series(proba.to_numpy().argmax(axis=1), index=proba.index)
+                regime = pd.Series(switching_regimes(proba.to_numpy(), getattr(c, "switch_threshold", None)),
+                                   index=proba.index)
                 value, metrics = self.score(regime)
                 row = dict(base)
                 if lr is not None:
@@ -135,7 +139,9 @@ class DynamicTuner:
         best["selected"] = True
         self.records.extend(rows)
         proba = probas[i_best]
-        valid = pd.DataFrame({"refit_date": d, "regime": proba.to_numpy().argmax(axis=1)}, index=proba.index)
+        valid = pd.DataFrame({"refit_date": d,
+                              "regime": switching_regimes(proba.to_numpy(), getattr(c, "switch_threshold", None))},
+                             index=proba.index)
         for k in proba.columns:
             valid[f"prob_{k}"] = proba[k].to_numpy()
         self.valid_regimes.append(valid)

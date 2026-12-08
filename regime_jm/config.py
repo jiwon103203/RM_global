@@ -88,6 +88,10 @@ class PipelineConfig:
     dynamic_lr: Tuple[float, ...] = ()            # (mamba) learning rate 후보 (없으면 mamba_lr 고정)
     dynamic_valid_months: int = 6                 # 검증 구간 길이 (개월)
     dynamic_metric: str = "sharpe"                # 검증 구간에서 최대화할 지표 (DYNAMIC_METRICS)
+    dynamic_train_window: Optional[int] = None    # 검증용 학습창 (행, 검증 구간 직전). 기본: train_window
+    # 국면 전환 기준: 지금 국면이 아닌 상태의 확률이 이 값을 넘을 때만 전환 (기본 None = argmax).
+    # --dynamic 의 검증 구간 0/1 전략에 적용된다 (dual-regime 논문의 0.7 switching threshold)
+    switch_threshold: Optional[float] = None
     # (내부) --dynamic --separate 의 타깃 실행으로 섞는 비중을 고를 검증 구간 국면이 필요함: 후보가 1개여도 검증한다
     dynamic_blend_target: bool = False
 
@@ -340,6 +344,10 @@ class PipelineConfig:
             if not self.separate and (len(self.seed_list) < 2 or not self.seed_vote):
                 raise ValueError("--ensemble-bear-vote 는 시드 2개 이상의 ensemble/both 실행, --seed-mode best "
                                  "--best-k 2 이상, 또는 --separate 에서만 쓸 수 있습니다")
+        if self.dynamic_train_window is not None and self.dynamic_train_window < self.min_train:
+            raise ValueError("dynamic_train_window 는 min_train 이상이어야 합니다")
+        if self.switch_threshold is not None and not 0.0 <= self.switch_threshold < 1.0:
+            raise ValueError("switch_threshold 는 0 이상 1 미만이어야 합니다 (예: 0.7)")
         if self.delay < 0 or any(d < 0 for d in self.delays):
             raise ValueError("delay 는 0 이상이어야 합니다")
         return self
