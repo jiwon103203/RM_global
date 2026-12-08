@@ -429,3 +429,39 @@ def test_cli_mamba_without_gpu_fails_cleanly(monkeypatch, universe_csv, tmp_path
     args = [a for a in FAST_ARGS]
     args[args.index("--encoder") + 1] = "mamba"
     assert run_dual_regime.main([universe_csv, "--out", str(tmp_path / "o")] + args) == 1
+
+
+def _download_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("download_dual_regime_data",
+                                                  os.path.join(ROOT, "scripts", "download_dual_regime_data.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclass 가 모듈을 찾는다
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_download_spec_blend_excess_and_splice():
+    """데이터 스크립트의 SPEC: 혼합 · -RF (전날 금리/100/252 차감) · > (뒤 구간이 있는 날부터 이어 붙이기). 네트워크 없음."""
+    dl = _download_module()
+    segs = dl.parse_spec("A*1+B*3>C-RF")
+    assert segs == [dl.Segment((("A", 0.25), ("B", 0.75)), False), dl.Segment((("C", 1.0),), True)]
+    assert dl.parse_spec("GC=F") == [dl.Segment((("GC=F", 1.0),), False)]
+    with pytest.raises(ValueError):
+        dl.parse_spec("A+")
+
+    idx = pd.bdate_range("2020-01-01", periods=6)
+    close = pd.DataFrame({"A": [100, 101, 102.01, 100.99, 101, 103.02],
+                          "C": [np.nan, np.nan, 50, 51, 50.49, 51]}, index=idx)
+    rf = pd.Series([2.52, 2.52, 2.52, 5.04, 5.04, 5.04], index=idx)  # 연율 % → 일간 0.0001, 0.0002
+    # 단일 티커는 원래 수준값
+    pd.testing.assert_series_equal(dl.asset_level(close, dl.parse_spec("A"), rf), close["A"])
+    level = dl.asset_level(close, dl.parse_spec("A>C-RF"), rf)
+    ret = level.pct_change().dropna()
+    assert level.index[0] == idx[0] and level.iloc[0] == 100.0
+    np.testing.assert_allclose(ret.loc[idx[1:3]], close["A"].pct_change().loc[idx[1:3]])  # C 기준일(idx[2]) 까지 A
+    c_ret = close["C"].pct_change()
+    np.testing.assert_allclose(ret.loc[idx[3]], c_ret.loc[idx[3]] - 0.0001)  # 전날(idx[2]) 금리 2.52%
+    np.testing.assert_allclose(ret.loc[idx[4:]], c_ret.loc[idx[4:]] - 0.0002)
+    # 뒤 구간이 먼저 시작하면 앞 구간은 쓰지 않는다
+    np.testing.assert_allclose(dl.asset_level(close, dl.parse_spec("C>A"), rf).to_numpy(), close["A"].to_numpy())

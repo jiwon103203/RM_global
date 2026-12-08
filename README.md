@@ -196,9 +196,16 @@ python run_dual_regime.py universe.csv --regimes-from out_dual --out out_dual_ta
 
 논문 표본(1990~, 첫 테스트 2000-01)을 그대로 쓰려면 Bloomberg 지수가 필요합니다. 없을 때 `scripts/download_dual_regime_data.py` 가 Yahoo Finance 수정주가와 FRED DTB3 로 대체 파일을 만듭니다.
 
-- `--preset long` (기본): ^SP500TR, ^MID, ^RUT, VEURX·VPACX 혼합(EAFE), VUSTX, VWEHX, VWESX, FRESX, ^SPGSCI, GC=F. ^MID · ^RUT 는 가격 지수(배당 제외), ^SPGSCI 는 현물 지수입니다. 금(GC=F)이 2000-08 부터라 공통 시작일이 2000-08 이고, 최소 학습(`--min-train 500`) + 검증 2년이 쌓인 2005년경부터 테스트가 시작됩니다 (학습창이 10년이 되는 것은 2010년경). 1990 년부터 쓰려면 금 열을 따로 구해 파일에 합치세요.
+논문(Exhibit 21)의 수익률 기준은 8개 자산이 총수익(TR) 지수, Commodity 가 초과수익(ER, 담보 T-bill 이자 제외) 지수 DBLCDBCE, Gold 가 LBMA 현물 가격(금은 현금흐름이 없어 가격 = 총수익)입니다. 스크립트는 수정주가(배당 · 분배금 재투자)로 같은 기준을 맞추고, 배당이 빠진 가격 지수(^MID, ^RUT 등)는 쓰지 않습니다.
+
+- `--preset long` (기본): ^SP500TR, IJH, IWM, VEURX·VPACX 혼합(EAFE), VUSTX, VWEHX, VWESX, FRESX, Commodity = `^TRCCRB>DBC-RF`, GC=F.
+  - 펀드 · ETF 는 보수만큼 지수보다 낮습니다 (IJH 0.05%, IWM 0.19%, DBC 0.85%/년 등).
+  - Commodity 는 2006-02 부터 DBC(DBLCDBCE 추종 + 담보 T-bill 이자) 수익률에서 T-bill 을 뺀 ER, 그 전은 TR/CC CRB 선물 지수입니다.
+  - ^RUTTR(Russell 2000 TR)은 1995 년부터 있지만 잘못된 값이 있어(2015-10-20 −26%, 다음 날 +33%) 쓰지 않습니다.
+  - 하이일드 펀드 NAV 는 1센트 단위라 일간 수익률이 0 인 날이 많습니다 (VWEHX 약 40%).
+  - 금(GC=F)이 2000-08 부터라 공통 시작일이 2000-08 이고, 최소 학습(`--min-train 500`) + 검증 2년이 쌓인 2005년경부터 테스트가 시작됩니다 (학습창이 10년이 되는 것은 2010년경). 1990 년부터 쓰려면 Bloomberg 데이터가 필요합니다.
 - `--preset etf`: 논문 Exhibit 21 의 ETF. SPBO 가 2011-04 부터라 테스트 구간이 짧습니다.
-- `--ticker Corporate=VFICX EAFE=VTMGX` 처럼 자산별로 바꿀 수 있습니다 (`T1*w1+T2*w2` 는 일간 리밸런싱 혼합).
+- `--ticker Corporate=VFICX 'Commodity=^SPGSCI>DBC-RF'` 처럼 자산별로 바꿀 수 있습니다. `T1*w1+T2*w2` 는 일간 리밸런싱 혼합, `SPEC-RF` 는 무위험 수익률을 뺀 초과수익, `SPEC1>SPEC2` 는 SPEC2 가 있는 날부터 SPEC2 로 이어 붙이기입니다.
 
 ### 옵션
 
