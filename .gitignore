@@ -7,6 +7,7 @@ dist/
 
 # pipeline / backtest outputs
 out/
+out_dual/
 train_backtest_results/
 e2e_backtest_results/
 rl_backtest_results/

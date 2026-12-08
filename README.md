@@ -26,6 +26,9 @@ regime_mamba/
                          End-to-End Regime Mamba (Mamba + 미분 가능한 jump penalty 로 국면을 직접 학습)
   data/, evaluate/       E2E 용 데이터셋 · 롤링 윈도우 · 스무딩 비교
 scripts/e2e_backtest.py  E2E 롤링 백테스트 진입점
+run_dual_regime.py       Dual-regime 자산배분 진입점 (아래 절, regime_jm 을 자산마다 사용)
+dual_regime/             universe · config · forecast · selection · portfolio · metrics · pipeline · plotting
+scripts/download_dual_regime_data.py   dual-regime 유니버스 무료 데이터 (Yahoo Finance · FRED)
 tests/                   인과성·파이프라인 테스트
 ```
 
@@ -69,7 +72,7 @@ python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mo
 | 단계 | 옵션 (기본값) |
 |---|---|
 | 데이터 | `--date-col/--close-col/--rf-col` (자동 인식), `--rf-unit annual_pct`, `--rf-const`, `--relative-benchmark`, `--signal-ret auto`, `--start/--end` |
-| 피처 | `--feature-set paper\|example\|extra\|none`, `--extra-features 파일:열:변환`, `--remove-series`, `--use-features`, `--warmup 252` |
+| 피처 | `--feature-set paper\|example\|extra\|minimalist\|none` (minimalist = ret · DD-log · sortino × half-life 1·5·10·21 의 12개), `--extra-features 파일:열:변환`, `--remove-series`, `--use-features`, `--warmup 252` |
 | 인코더 | `--encoder none\|mamba`, `--device auto\|cuda\|cuda:N`, `--mamba-seq-len 60`, `--mamba-warmup-context`, `--mamba-d-model 8`, `--mamba-d-state 32`, `--mamba-d-conv 4`, `--mamba-expand 2`, `--mamba-layers 4`, `--mamba-dropout 0.1`, `--mamba-epochs 100`, `--mamba-patience 10`, `--mamba-batch-size 1024`, `--mamba-lr 5e-4`, `--mamba-valid-frac 0.2`, `--mamba-horizons 1`, `--mamba-targets return`, `--mamba-loss-weights`, `--separate`, `--separate-weights`, `--separate-features`, `--separate-jump-penalty`, `--separate-loss-weights` |
 | 모델 | `--model jm\|sjm`, `--discrete`, `--n-states 2`, `--jump-penalty 50`, `--max-feats`, `--pin-features`, `--n-init 10`, `--clip-mul 3`, `--center-distance` |
 | 재추정 | `--train-window 3000`, `--min-train 500`, `--refit-months 1,7`, `--oos-start` |
@@ -154,12 +157,85 @@ Jump Model 없이 Mamba가 국면 확률을 직접 출력하도록 학습하는 
 python scripts/e2e_backtest.py --data_path data.csv --feature_set paper --e2e_preset balanced   # CSV: Date, returns, target_returns_1
 ```
 
+## Dual-regime 자산배분 (`run_dual_regime.py`)
+
+Luo & Mulvey (2026), *Regime-Aware Asset Allocation with Dual-Regime Signals and Regime-Dependent Asset Selection* 을 구현합니다. 논문의 국면 모델 SJM(식별) + XGBoost(다음 날 예측) 을 **RegimeMamba (12개 피처 → Mamba hidden → Jump Model 온라인 추론)** 로 바꾸고, 변수 · 시장 데이터 · 학습 일정 · 자산 선택 · 포트폴리오 · 평가는 논문과 같게 두었습니다.
+
+```bash
+python scripts/download_dual_regime_data.py --out universe.csv          # (Bloomberg 데이터가 없을 때) 무료 대체 데이터
+python run_dual_regime.py universe.csv --device cuda:0                   # 논문 설정 (GPU)
+python run_dual_regime.py universe.csv --asset-workers 4 --asset-devices cuda:0,cuda:1   # (자산 × 시드) 작업 4개 동시, GPU 2개에 배정
+python run_dual_regime.py universe.csv --n-seeds 5 --asset-workers 10    # 시드 5개의 상태 확률 평균
+python run_dual_regime.py universe.csv --encoder none                    # Mamba 없이 12개 피처 → Jump Model (CPU, 비교용)
+python run_dual_regime.py universe.csv --regimes-from out_dual --out out_dual_tau21 --smoothing-window 21   # 학습 없이 Step 3 만 다시
+```
+
+### 논문과의 대응
+
+| 논문 | 이 구현 (기본값) |
+|---|---|
+| 자산 (Exhibit 1 · 21): LargeCap(S&P 500, 글로벌 국면), MidCap, SmallCap, EAFE, Treasury, HighYield, Corporate, REIT, Commodity, Gold + RiskFree(3개월 T-bill) | 같음 (`--assets`, `--global-asset LargeCap`). 열 이름이 자산 이름 · Bloomberg 티커(SPTR, SPTRMDCP, RU20INTR, NDDUEAFE, LUTLTRUU, IBOXHY, LUACTRUU, DJUSRET, DBLCDBCE, GOLDLNPM) · ETF 티커(IVV, IJH, IWM, EFA, SPTL, HYG, SPBO, IYR, DBC, GLD) 면 자동 인식, 아니면 `--asset-col LargeCap=열`. RiskFree 는 DTB3 · rf · RiskFree 열 (연율 %, `--rf-unit`) |
+| Minimalist 피처 12개: 초과수익률의 Return · Downside Deviation · Sortino × half-life 1, 5, 10, 21 | `--feature-set minimalist` (`ret_h`, `DD-log_h`, `sortino_h`, h = 1·5·10·21). `--feature-return excess` (rf 차감) |
+| 국면 모델: SJM 식별 + XGBoost 다음 날 예측 | **RegimeMamba**: 피처 → Mamba (다음 날 수익률 예측으로 학습) → hidden 벡터 → Jump Model (`--encoder mamba`, `--model jm`, 연속형). t 일 상태 확률은 t 일까지의 데이터로 온라인 추론하며 t+1 일 국면 예측으로 씁니다 |
+| 분기 재추정 (1 · 4 · 7 · 10월), 첫 테스트 2000-01, 테스트 3개월 | `--refit-months 1,4,7,10`, `--oos-start 2000-01-01` |
+| Algorithm 2: 8년 학습 → 2년 검증으로 λ ∈ {10, …, 100} 선택 (0/1 RiskFree-Asset 전략 Sharpe, 10bp) → 10년으로 재학습 | `--valid-train-window 2016` (8년) · `--valid-months 24` · `--jump-penalties 10,20,…,100` · `--dynamic-metric sharpe` · `--train-window 2520` (10년). 자산마다 따로 고릅니다. `--dynamic-lr` 로 Mamba learning rate 도 함께 고를 수 있습니다 |
+| 전환 기준: 다른 국면의 예측 확률이 0.7 을 넘을 때만 국면 전환 | `--switch-threshold 0.7` (검증 구간 국면에도 같은 기준, `none` 이면 argmax) |
+| 식 11-12: 최근 τ=63 일 중 같은 결합 국면(글로벌, 자산) 날의 지수가중(α = 2/(τ+1)) bull 확률 p̃ | `--smoothing-window 63` |
+| 식 9-10: BMDA = {글로벌 bear 일에 bull & p̃ > 0.7 인 자산} ∪ {RiskFree}, BMGA = {글로벌 bull 일에 bull & p̃ > 0.7 인 자산} ∪ {LargeCap} | `--selection-threshold 0.7` |
+| Exhibit 7 전략: SP500 Buy-and-Hold, 0/1 RiskFree-SP500, Treasury-SP500, Gold-SP500, Fixed Basket, BMDA-SP500, BMDA-BMGA (집합 내 균등 비중) | 같음. Fixed Basket 은 `--growth-basket` (LargeCap, MidCap, SmallCap, EAFE, REIT) / `--defensive-basket` (Treasury, Gold, Corporate, RiskFree) |
+| 매일 리밸런싱, 비중 표류, 편도 10bp, t 일 예측 → t+1 일 적용 | `--cost-bps 10`, `--delay 1`. TC = τ·Σ\|w_t − w̃_t\|, turnover = Σ\|w_t − w̃_t\| 의 일평균 (전량 교체 = 2) |
+| 75/25 기준 (Exhibit 19: 주식 75% 를 지역 비중으로 · Treasury 25%) | `--benchmark-weights LargeCap=0.4125 MidCap=0.075 SmallCap=0.0375 EAFE=0.225 Treasury=0.25` |
+| 성과: Exhibit 16 (Excess Ret · Vol · Sharpe · AvgDD · MDD · Calmar · Turnover), 18 (국면별), 20 (75/25 대비 Active Return · IR · UCR · DCR), 23 (거래비용 민감도) | `performance.csv`, `performance_by_regime.csv`, `active_performance.csv`, `tc_sensitivity.csv` (`--tc-grid 0,5,10,20,50`) |
+| 국면 평가: Exhibit 9 (전이), 10 · 12 (국면별 수익률), 11 (예측 정확도), 13 (자산별 0/1 전략), 15 (집합 편입 빈도), 22 (λ*) | `global_transition.csv`, `returns_by_*_regime.csv`, `forecast_accuracy.csv`, `asset_switching.csv`, `set_frequency.csv` (`--split-date 2013-01-01` 전후), `jump_penalties.csv` |
+
+예측 정확도(Exhibit 11)의 기준 국면은 재추정마다 [학습창 + 테스트 구간] 전체에 같은 표현(Mamba hidden 또는 피처)과 고른 λ* 로 Jump Model 을 사후 적합한 국면입니다 (`ref_regime`, 거래에는 쓰지 않음, `--no-reference-labels` 로 끔).
+
+### 입력
+
+날짜 + 10개 위험자산 + RiskFree 의 넓은 표 (csv/xlsx). 위험자산은 총수익 지수 수준값(`--asset-values level`, 기본) 또는 일간 수익률(`return`). 거래일은 글로벌 자산(LargeCap)이 있는 날이며 다른 자산의 빈 날은 직전 값(수익률 0)으로 채웁니다. 모든 열이 있는 첫날부터 씁니다. RiskFree 의 t 일 수익률은 t−1 일 금리입니다.
+
+논문 표본(1990~, 첫 테스트 2000-01)을 그대로 쓰려면 Bloomberg 지수가 필요합니다. 없을 때 `scripts/download_dual_regime_data.py` 가 Yahoo Finance 수정주가와 FRED DTB3 로 대체 파일을 만듭니다.
+
+- `--preset long` (기본): ^SP500TR, ^MID, ^RUT, VEURX·VPACX 혼합(EAFE), VUSTX, VWEHX, VWESX, FRESX, ^SPGSCI, GC=F. ^MID · ^RUT 는 가격 지수(배당 제외), ^SPGSCI 는 현물 지수입니다. 금(GC=F)이 2000-08 부터라 공통 시작일이 2000-08 이고, 최소 학습(`--min-train 500`) + 검증 2년이 쌓인 2005년경부터 테스트가 시작됩니다 (학습창이 10년이 되는 것은 2010년경). 1990 년부터 쓰려면 금 열을 따로 구해 파일에 합치세요.
+- `--preset etf`: 논문 Exhibit 21 의 ETF. SPBO 가 2011-04 부터라 테스트 구간이 짧습니다.
+- `--ticker Corporate=VFICX EAFE=VTMGX` 처럼 자산별로 바꿀 수 있습니다 (`T1*w1+T2*w2` 는 일간 리밸런싱 혼합).
+
+### 옵션
+
+| 단계 | 옵션 (기본값) |
+|---|---|
+| 데이터 | `--asset-col ASSET=COL`, `--date-col`, `--rf-col`, `--rf-unit annual_pct`, `--rf-const`, `--asset-values level\|return`, `--assets` (10개), `--global-asset LargeCap`, `--start/--end` |
+| 피처 | `--feature-set minimalist`, `--feature-return excess\|total`, `--warmup 63`, `--extra-features 파일:열:변환` (선택, 모든 자산에 더함) |
+| 국면 모델 | `--encoder mamba\|none`, `--device auto`, `--mamba-*` (`run_pipeline.py` 와 같음), `--model jm\|sjm`, `--discrete`, `--n-init 10`, `--clip-mul 3`, `--seed 0`, `--n-seeds 1`, `--seeds` |
+| 롤링 · 검증 | `--train-window 2520`, `--valid-train-window 2016`, `--valid-months 24`, `--min-train 500`, `--refit-months 1,4,7,10`, `--oos-start 2000-01-01`, `--jump-penalties 10,…,100`, `--dynamic-lr`, `--dynamic-metric sharpe`, `--no-dynamic` (+ `--jump-penalty 50` 고정) |
+| 자산 선택 | `--switch-threshold 0.7` (`none` = argmax), `--selection-threshold 0.7`, `--smoothing-window 63`, `--no-reference-labels` |
+| 포트폴리오 | `--cost-bps 10`, `--delay 1`, `--growth-basket`, `--defensive-basket`, `--benchmark-weights ASSET=W …`, `--tc-grid 0,5,10,20,50`, `--split-date 2013-01-01` |
+| 실행 | `--asset-workers 1`, `--asset-devices cuda:0,cuda:1`, `--regimes-from DIR`, `--no-plots`, `-v/-q`, `--out out_dual` |
+
+자산 10개 × 시드는 서로 독립이라 `--asset-workers N` 으로 N개를 별도 프로세스에서 동시에 돌립니다 (`--seed-workers` 와 같은 방식, 로그 줄 앞에 `[자산 seed s]`). 시드가 여러 개면 자산마다 시드별 상태 확률을 평균한 뒤 전환 기준을 적용합니다. `--regimes-from` 은 이전 실행의 `assets/<자산>/regimes.csv` 확률을 읽어 Step 1-2 를 건너뛰므로, 전환 · 선택 기준, 평활 창, 바스켓, 거래비용만 바꿔 볼 때 씁니다.
+
+### 출력 (`--out`, 기본 `out_dual/`)
+
+| 파일 | 내용 |
+|---|---|
+| `assets/<자산>/regimes.csv` | 신호일별 `regime` (전환 기준 적용, 0 = bull), `prob_0` · `prob_1`, `raw_regime` (argmax), `refit_date`, `ref_regime` (사후 기준), 여러 시드면 `regime_seed<s>` · `agreement` |
+| `assets/<자산>/dynamic_tuning.csv`, `dynamic_valid_regimes.csv`, `refit_params.csv`, `features.csv`, `mamba_train_log.csv`, `dynamic_mamba_train_log.csv` | 재추정 × λ(· lr) 후보별 검증 성과와 `selected`, 고른 후보의 검증 구간 국면, 상태별 파라미터, 12개 피처, Mamba 학습 기록 |
+| `regime_forecasts.csv` | 자산별 국면 · bull 확률 (넓은 표) |
+| `asset_sets.csv`, `set_frequency.csv`, `asset_sets.png` | 신호일별 글로벌 · 자산 국면, 평활 확률 p̃, BMDA/BMGA 편입과 구성, 집합별 자산 편입 빈도 (Exhibit 15) |
+| `strategy_returns.csv`, `strategies/<전략>.csv`, `wealth.png` | 전략 일별 수익률, 전략별 수익률 · 비용 · turnover · 적용 비중 `w_<자산>`, 자산 곡선 (Exhibit 17) |
+| `performance.csv`, `performance_by_regime.csv`, `active_performance.csv`, `tc_sensitivity.csv`, `tc_sensitivity.png` | Exhibit 16, 18, 20, 23 |
+| `global_transition.csv`, `returns_by_global_regime.csv`, `returns_by_asset_regime.csv`, `forecast_accuracy.csv`, `asset_switching.csv`, `jump_penalties.csv`, `global_regimes.png`, `asset_regimes.png`, `jump_penalties.png` | Exhibit 8 – 13, 22 |
+| `current_state.json`, `run_config.json` | 마지막 신호일의 글로벌 · 자산 국면, BMDA/BMGA, BMDA-BMGA · BMDA-SP500 목표 비중 (다음 거래일 적용), 실행 설정 |
+
+국면별 성과(`performance_by_regime.csv`)는 해당 국면 적용일만 이어 붙여 계산하므로 국면이 바뀌는 날의 거래비용이 그 국면에 들어갑니다 (예: 0/1 RiskFree-SP500 의 bear 구간 초과수익이 0 보다 약간 낮음).
+
 ## 인과성 규칙 (`tests/`에서 검증)
 
 - 클리핑·표준화·Mamba 학습은 재추정일 이전 학습창으로만 합니다.
 - `--dynamic`의 후보 학습·검증 백테스트·선택은 재추정일 이전 데이터(검증 구간은 그 직전 6개월)로만 합니다.
 - t일의 국면(과 hidden 벡터)은 t일까지의 데이터만 씁니다.
 - 거래는 신호보다 `--delay`일 늦게 체결됩니다.
+- (dual-regime) 검증용 학습창 · 검증 구간 · 본 학습창은 모두 재추정일 이전이고, t 일의 결합 국면 평활 확률 · BMDA/BMGA 는 t 일까지의 예측만 씁니다. 사후 기준 국면(`ref_regime`)은 정확도 평가에만 씁니다.
 
 ## License
 
