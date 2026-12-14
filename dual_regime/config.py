@@ -59,6 +59,7 @@ class DualRegimeConfig(PipelineConfig):
     asset_columns: Dict[str, str] = field(default_factory=dict)  # 자산 → 입력 열 이름
     asset_values: str = "level"                    # level | return
     feature_return: str = "excess"                 # 피처 · 모델 학습 수익률: excess (rf 차감) | total
+    macro_assets: Tuple[str, ...] = ()             # --macro · --extra-features 를 더할 자산 (기본: 모든 자산)
 
     # --- 국면 → 자산 선택 ---
     reference_labels: bool = True                  # 사후 기준 국면 (Exhibit 11 정확도) 계산
@@ -86,11 +87,18 @@ class DualRegimeConfig(PipelineConfig):
     def tradables(self) -> Tuple[str, ...]:
         return tuple(self.assets) + (RISK_FREE,)
 
+    @property
+    def best_seeds(self) -> bool:
+        """--seed-mode best: 재추정마다 검증 상위 best_k 개 시드만 평균 (아니면 ensemble: 모든 시드 평균)."""
+        return str(self.seed_mode or "").strip().lower() == "best"
+
     def asset_config(self, asset: str, seed: Optional[int] = None, device: Optional[str] = None) -> PipelineConfig:
         """자산 하나 · 시드 하나의 단일 자산 RegimeMamba 설정 (``rolling`` · ``dynamic`` · ``mamba_encoder`` 가 읽는다)."""
         values = {f.name: getattr(self, f.name) for f in dataclasses.fields(PipelineConfig)}
+        # seed_mode best 면 시드가 후보라 jump penalty · lr 후보가 하나여도 검증 점수를 남긴다 (아래 elif)
         values.update(seed=self.seed_list[0] if seed is None else int(seed), seeds=(), n_seeds=1,
-                      seed_mode="ensemble", best_k=1, ensemble_bear_vote=None, seed_workers=1, seed_devices=(),
+                      seed_mode="best" if self.best_seeds else "ensemble", best_k=1, ensemble_bear_vote=None,
+                      seed_workers=1, seed_devices=(),
                       relative_benchmark=None, signal_ret="absolute", backtest_ret="absolute", min_cash=0.0,
                       max_cash=1.0, hmm=False, inference=False, plots=False, separate=False, separate_weights=(),
                       separate_features={}, separate_jump_penalty={}, separate_loss_weights={},
@@ -100,13 +108,29 @@ class DualRegimeConfig(PipelineConfig):
         grid = tuple(float(v) for v in self.dynamic_jump_penalty)
         if not self.dynamic:  # jump penalty 고정 (--jump-penalty)
             values.update(dynamic_jump_penalty=(), dynamic_lr=())
-        elif len(set(grid)) < 2 and len(set(self.dynamic_lr)) < 2:
+        elif len(set(grid)) < 2 and len(set(self.dynamic_lr)) < 2 and not self.best_seeds:
             # 후보가 하나뿐이면 검증 없이 그 jump penalty 로 고정
             values.update(dynamic=False, dynamic_jump_penalty=(), dynamic_lr=(),
                           jump_penalty=grid[0] if grid else self.jump_penalty)
         return PipelineConfig(**values).validate()
 
     def validate(self) -> "DualRegimeConfig":
+        mode = str(self.seed_mode or "").strip().lower()
+        if mode not in ("ensemble", "best"):
+            raise ValueError(f"seed_mode 는 ensemble 또는 best 여야 합니다 (got {self.seed_mode!r})")
+        if self.best_k < 1:
+            raise ValueError("--best-k 는 1 이상이어야 합니다")
+        if self.best_k > 1 and not self.best_seeds:
+            raise ValueError("--best-k 는 --seed-mode best 에서만 쓸 수 있습니다")
+        if self.best_seeds and not self.regimes_from:  # --regimes-from 은 저장된 시드 수로 불러올 때 검사
+            if len(self.seed_list) < 2:
+                raise ValueError("--seed-mode best 에는 시드가 2개 이상 필요합니다 (--n-seeds / --seeds)")
+            if self.best_k >= len(self.seed_list):
+                raise ValueError(f"--best-k ({self.best_k}) 는 시드 수({len(self.seed_list)})보다 작아야 합니다 "
+                                 "(시드를 모두 고르면 ensemble 과 같습니다)")
+            if not (self.dynamic or self.encoder == "mamba"):
+                raise ValueError("--seed-mode best 는 시드를 검증 성과로 고르므로 검증 (--no-dynamic 이 아님) 또는 "
+                                 "--encoder mamba (Mamba 검증 손실) 가 필요합니다")
         if not self.regimes_from:
             self.asset_config(self.global_asset)  # 단일 자산 설정 (Mamba · Jump Model · 롤링 · --dynamic) 검사
         if not self.input:
@@ -142,6 +166,11 @@ class DualRegimeConfig(PipelineConfig):
             raise ValueError("asset_workers 는 1 이상이어야 합니다")
         if self.n_seeds < 1 or len(set(self.seed_list)) != len(self.seed_list):
             raise ValueError("시드 목록이 비었거나 중복이 있습니다")
+        unknown = set(self.macro_assets) - set(self.assets)
+        if unknown:
+            raise ValueError(f"--macro-assets 의 {sorted(unknown)} 이 assets 에 없습니다: {list(self.assets)}")
+        if self.macro_assets and not (self.macro or self.extra_features):
+            raise ValueError("--macro-assets 는 --macro 나 --extra-features 와 함께 써야 합니다")
         return self
 
     def to_dict(self) -> dict:

@@ -33,6 +33,8 @@ class PipelineConfig:
     extra_features: List[str] = field(default_factory=list)   # 파일:열:변환
     remove_series: List[str] = field(default_factory=list)
     use_features: Tuple[str, ...] = ()     # 이 피처/계열만 남김 (기본: 전부). --separate 에선 --separate-features 가 우선
+    macro: Tuple[str, ...] = ()            # 카탈로그 매크로 변수 NAME[=열][:변환] (regime_jm.macro, 예: DXY VIX PCR)
+    macro_file: Optional[str] = None       # --macro 를 읽을 파일 (기본: 입력 파일)
     warmup: int = 252
 
     # 모델
@@ -198,6 +200,11 @@ class PipelineConfig:
             raise ValueError("입력 파일(input)이 필요합니다")
         if self.backtest_ret not in ("absolute", "relative"):
             raise ValueError("backtest_ret must be absolute or relative")
+        if self.macro:
+            from .macro import parse_macro_specs
+            parse_macro_specs(self.macro)
+        elif self.macro_file:
+            raise ValueError("--macro-file 은 --macro 와 함께 써야 합니다")
         if self.backtest_ret == "relative" and not self.relative_benchmark:
             raise ValueError("--backtest-ret relative 에는 --relative-benchmark 가 필요합니다")
         if self.model not in ("jm", "sjm"):

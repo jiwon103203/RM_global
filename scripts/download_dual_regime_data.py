@@ -21,6 +21,17 @@ Gold 는 LBMA 현물 가격(금은 현금흐름이 없어 가격 = 총수익) �
     python scripts/download_dual_regime_data.py --ticker Corporate=VFICX EAFE=VTMGX --out universe.csv
     python run_dual_regime.py universe.csv --device cuda:0
 
+글로벌 매크로 변수 (``run_dual_regime.py --macro`` · ``run_pipeline.py --macro`` 의 카탈로그, ``--list-macro``) 는
+``--macro`` 로 같은 이름의 열을 가진 별도 파일(``--macro-out``, 기본 macro.csv)에 받는다. 열마다 원래 관측일 그대로
+(주간 NFCI 는 금요일) 저장하고, 빈 날은 비워 둔다::
+
+    python scripts/download_dual_regime_data.py --macro DXY,VIX,PCR,T10Y2Y,CREDIT --out universe.csv
+    python scripts/download_dual_regime_data.py --macro-only --macro all --macro-out macro.csv
+    python run_dual_regime.py universe.csv --macro DXY VIX T10Y2Y CREDIT --macro-file macro.csv
+
+소스: FRED (fredgraph.csv), Yahoo Finance (yfinance), Cboe 풋/콜 비율 아카이브 (1995-09 ~ 2019-10-04 까지만 무료로
+제공되므로 그 뒤까지 쓰려면 다른 데이터의 열을 PCR 이름으로 넣거나 ``--macro PCR=열`` 로 지정한다).
+
 ``--ticker ASSET=SPEC`` 의 SPEC:
     T                   티커 하나 (수정주가)
     T1*w1+T2*w2         일간 리밸런싱 혼합 (예: EAFE=VEURX*0.65+VPACX*0.35)
@@ -33,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import sys
 import urllib.request
 from dataclasses import dataclass
@@ -40,6 +52,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from regime_jm.macro import CATALOG, MacroVar, lookup  # noqa: E402
 
 ASSETS = ("LargeCap", "MidCap", "SmallCap", "EAFE", "Treasury", "HighYield", "Corporate", "REIT", "Commodity", "Gold")
 
@@ -63,6 +78,14 @@ LONG = {  # 긴 표본 대체 (괄호: Yahoo 시작, 논문 지수와의 차이)
 }
 PRESETS = {"etf": ETF, "long": LONG}
 FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}"
+CBOE_URL = "https://cdn.cboe.com/resources/options/volume_and_call_put_ratios/{name}.csv"
+# Cboe 풋/콜 비율 무료 아카이브: 앞 파일부터 이어 붙이고 겹치는 날은 뒤 파일 값 (1995-09 ~ 2003, 2003-10 ~ 2012-06,
+# 2006-11 ~ 2019-10-04). 2019-10 이후는 CSV 로 제공되지 않는다
+CBOE_FILES = {
+    "total": ("pcratioarchive", "totalpcarchive", "totalpc"),
+    "equity": ("pcratioarchive", "equitypcarchive", "equitypc"),
+    "index": ("pcratioarchive", "indexpcarchive", "indexpc"),
+}
 
 
 @dataclass(frozen=True)
@@ -149,6 +172,90 @@ def download_fred(series: str = "DTB3") -> pd.Series:
     return s.rename(series)
 
 
+def _fetch_text(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def parse_cboe_csv(text: str, kind: str) -> pd.Series:
+    """Cboe 풋/콜 CSV (머리말 몇 줄 + DATE · ... · P/C Ratio 표) → 날짜별 비율. kind: total | equity | index.
+
+    통합 아카이브(pcratioarchive)는 TOTAL · INDEX · EQUITY 비율 열이 함께 있어 kind 로 고른다.
+    """
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.split(",", 1)[0].strip().strip('"').lower() in ("date", "trade_date")), None)
+    if start is None:
+        raise ValueError("Cboe CSV 에서 DATE 머리줄을 찾지 못했습니다")
+    df = pd.read_csv(io.StringIO("\n".join(lines[start:])), dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+    ratio = [c for c in df.columns[1:] if "ratio" in c.lower() and len(c) < 60]
+    if len(ratio) > 1:
+        ratio = [c for c in ratio if kind.lower() in c.lower()]
+    if len(ratio) != 1:
+        raise ValueError(f"Cboe CSV 에서 {kind} 풋/콜 비율 열을 고르지 못했습니다: {list(df.columns)}")
+    dates = pd.to_datetime(df.iloc[:, 0].str.strip(), format="%m/%d/%Y", errors="coerce")
+    values = pd.to_numeric(df[ratio[0]].str.strip(), errors="coerce")
+    s = pd.Series(values.to_numpy(), index=dates).dropna()
+    s = s[s.index.notna() & (s > 0)]
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+def download_cboe(kind: str) -> pd.Series:
+    """Cboe 무료 아카이브 파일들을 이어 붙인 풋/콜 비율 (겹치는 날은 뒤 파일 우선)."""
+    out: Optional[pd.Series] = None
+    for name in CBOE_FILES[kind]:
+        s = parse_cboe_csv(_fetch_text(CBOE_URL.format(name=name)), kind)
+        out = s if out is None else s.combine_first(out)
+    return out
+
+
+def download_macro(names: Sequence[str], start: Optional[str], end: Optional[str],
+                   fetch: Optional[Dict[str, object]] = None) -> pd.DataFrame:
+    """카탈로그 매크로 변수 → 넓은 표 (열 = 카탈로그 이름, 각자의 관측일, 빈 날은 NaN).
+
+    fetch 로 소스별 함수를 바꿀 수 있다 (테스트용): {"fred": f(series), "yahoo": f(tickers, start, end), "cboe": f(kind)}.
+    """
+    fetch = {"fred": download_fred, "yahoo": download_prices, "cboe": download_cboe, **(fetch or {})}
+    vars_: List[MacroVar] = [lookup(n) for n in names]
+    yahoo = [v for v in vars_ if v.source.startswith("yahoo:")]
+    cols: Dict[str, pd.Series] = {}
+    if yahoo:
+        close = fetch["yahoo"]([v.source_code for v in yahoo], start, end)
+        for v in yahoo:
+            cols[v.name] = close[v.source_code].dropna()
+    for v in vars_:
+        kind, code = v.source.split(":", 1)
+        if kind == "fred":
+            cols[v.name] = fetch["fred"](code).dropna()
+        elif kind == "cboe":
+            cols[v.name] = fetch["cboe"](code).dropna()
+        elif kind != "yahoo":
+            raise ValueError(f"알 수 없는 소스 {v.source}")
+    out = pd.DataFrame({n: cols[n] for n in [v.name for v in vars_]})
+    out.index = pd.DatetimeIndex(out.index).tz_localize(None).normalize()
+    if start is not None:
+        out = out[out.index >= pd.Timestamp(start)]
+    if end is not None:
+        out = out[out.index <= pd.Timestamp(end)]
+    out = out.dropna(how="all").sort_index()
+    out.index.name = "date"
+    return out
+
+
+def parse_macro_names(items: Sequence[str]) -> List[str]:
+    names: List[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            for n in (CATALOG if part.lower() == "all" else [lookup(part).name]):
+                if n not in names:
+                    names.append(n)
+    return names
+
+
 def build_universe(specs: Dict[str, str], start: Optional[str], end: Optional[str],
                    rf_series: str = "DTB3") -> pd.DataFrame:
     parsed = {a: parse_spec(s) for a, s in specs.items()}
@@ -173,7 +280,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--end", default=None)
     p.add_argument("--rf-series", default="DTB3", help="FRED 무위험금리 시리즈 (연율 %%)")
     p.add_argument("--out", default="universe.csv")
+    p.add_argument("--macro", nargs="+", default=[], metavar="NAMES",
+                   help="함께 받을 글로벌 매크로 변수 (콤마 · 공백, all = 카탈로그 전부; run_dual_regime.py --list-macro)")
+    p.add_argument("--macro-out", default="macro.csv", help="매크로 변수 파일")
+    p.add_argument("--macro-only", action="store_true", help="유니버스는 받지 않고 매크로 변수만")
     args = p.parse_args(argv)
+
+    try:
+        macro_names = parse_macro_names(args.macro)
+    except ValueError as e:
+        p.error(str(e))
+    if args.macro_only and not macro_names:
+        p.error("--macro-only 에는 --macro 가 필요합니다")
+    if macro_names:
+        macro = download_macro(macro_names, args.start, args.end)
+        macro.to_csv(args.macro_out, float_format="%.8g")
+        print(f"{args.macro_out}: {len(macro)} rows, {macro.index[0].date()} ~ {macro.index[-1].date()}")
+        for c in macro.columns:
+            v = CATALOG[c]
+            s = macro[c].dropna()
+            print(f"  {c:13s} {v.source:22s} {s.index[0].date()} ~ {s.index[-1].date()} ({len(s)} obs, "
+                  f"기본 변환 {v.transform})" + (f"  ※ {v.note}" if v.note else ""))
+        print(f"사용: python run_dual_regime.py universe.csv --macro {' '.join(macro.columns)} "
+              f"--macro-file {args.macro_out}")
+    if args.macro_only:
+        return 0
 
     specs = dict(PRESETS[args.preset])
     for item in args.ticker:

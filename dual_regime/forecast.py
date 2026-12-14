@@ -10,7 +10,13 @@
        - 본 학습: d 직전 10년(8년 + V)으로 Mamba → Jump Model(λ*) 을 다시 학습 (``regime_jm.rolling``)
        - 테스트: [d, 다음 분기) 를 온라인 추론. t 일 상태 확률은 t 일까지의 데이터만 쓰며 t+1 일 국면 예측으로 쓴다
   3. 상태 0 = bull (평균 수익률이 높은 상태, sort_by="cumret"), 1 = bear. 전환 기준 0.7 을 적용한 국면이 ``regime``.
-시드가 여러 개면 시드별 상태 확률을 평균한 뒤 전환 기준을 적용한다.
+시드가 여러 개면 시드별 상태 확률을 평균한 뒤 전환 기준을 적용한다. ``seed_mode="best"`` (``--seed-mode best``) 면
+재추정마다 검증 점수가 가장 좋은 ``best_k`` 개 시드만 골라 그 시드들의 확률을 평균한다 (``select_seeds``):
+  - 검증(기본, ``--no-dynamic`` 이 아님): 각 시드가 고른 λ(· lr) 후보의 직전 검증 구간 0/1 전략 성과 (dynamic_tuning 의
+    selected 행 score, ``--dynamic-metric``, 클수록 좋음)
+  - ``--no-dynamic --encoder mamba``: 학습창 뒤쪽 Mamba early stopping 검증 손실 (작을수록 좋음)
+점수는 재추정일 이전 데이터로만 잰 값이라 고르는 데 테스트 구간 데이터를 쓰지 않는다 (``run_pipeline --seed-mode best
+--best-k`` 와 같은 규칙: 같은 점수면 앞 시드, NaN 은 맨 뒤).
 """
 
 from __future__ import annotations
@@ -43,8 +49,10 @@ class AssetForecast:
     """자산 하나의 Step 1-2 결과.
 
     regimes   신호일별: regime (전환 기준 적용) · label · prob_0 (bull) · prob_1 (bear) · raw_regime (argmax) ·
-              refit_date · ref_regime (사후 기준) [· 시드별 regime_seed<s> · agreement]
+              refit_date · ref_regime (사후 기준) [· 시드별 regime_seed<s> · agreement] [· selected_seeds (best)]
     params    재추정 × 상태별 파라미터 (seed 열), tuning: 재추정 × λ 후보 검증 성과 (seed 열, selected = λ*)
+    seed_regimes  (시드 2개 이상) 시드별 국면표를 세로로 이은 표 (seed 열) — --regimes-from 에서 시드를 다시 고를 때 쓴다
+    selection     (seed_mode best) 재추정일 × 순위별 고른 시드와 검증 점수 (``select_seeds``)
     """
     asset: str
     regimes: pd.DataFrame
@@ -55,6 +63,8 @@ class AssetForecast:
     mamba_log: Optional[pd.DataFrame] = None
     tuning_mamba_log: Optional[pd.DataFrame] = None
     seeds: List[int] = field(default_factory=list)
+    seed_regimes: Optional[pd.DataFrame] = None
+    selection: Optional[pd.DataFrame] = None
 
 
 def forecast_asset(cfg: DualRegimeConfig, asset: str, data: pd.DataFrame, seed: int, device: Optional[str] = None,
@@ -92,30 +102,143 @@ def forecast_asset(cfg: DualRegimeConfig, asset: str, data: pd.DataFrame, seed: 
     }
 
 
-def combine_seeds(tables: Dict[int, pd.DataFrame], threshold: Optional[float], n_states: int = 2) -> pd.DataFrame:
-    """시드별 국면표 → 상태 확률 평균 + 전환 기준 국면 (시드가 하나면 그 시드의 확률에 전환 기준만 적용)."""
+def combine_seeds(tables: Dict[int, pd.DataFrame], threshold: Optional[float], n_states: int = 2,
+                  chosen: Optional[Dict[pd.Timestamp, Sequence[int]]] = None) -> pd.DataFrame:
+    """시드별 국면표 → 상태 확률 평균 + 전환 기준 국면 (시드가 하나면 그 시드의 확률에 전환 기준만 적용).
+
+    chosen ({재추정일: 시드 목록}, ``select_seeds``) 을 주면 날짜마다 그 날을 맡은 재추정에서 고른 시드의 확률만 평균하고
+    (``--seed-mode best``), agreement · ref_regime 다수결도 고른 시드 안에서 계산하며 selected_seeds 열을 더한다.
+    전환 기준은 이어 붙인 평균 확률 전체에 한 번 적용한다 (재추정 경계에서도 직전 국면을 이어 받음).
+    """
     seeds = list(tables)
     idx = tables[seeds[0]].index
     for t in tables.values():
         idx = idx.intersection(t.index)
     prob_cols = [f"prob_{k}" for k in range(n_states)]
-    P = np.mean([tables[s].loc[idx, prob_cols].to_numpy(dtype=float) for s in seeds], axis=0)
+    probs = np.stack([tables[s].loc[idx, prob_cols].to_numpy(dtype=float) for s in seeds], axis=1)  # 날짜 × 시드 × 상태
+    refit = pd.DatetimeIndex(tables[seeds[0]].loc[idx, "refit_date"])
+    if chosen is None:
+        W = np.full((len(idx), len(seeds)), 1.0 / len(seeds))
+        picked = None
+    else:
+        for s in seeds[1:]:
+            if not pd.DatetimeIndex(tables[s].loc[idx, "refit_date"]).equals(refit):
+                raise ValueError(f"시드 {s} 의 재추정일이 시드 {seeds[0]} 와 다릅니다")
+        W = np.zeros((len(idx), len(seeds)))
+        picked = np.full(len(idx), "", dtype=object)
+        for d, members in chosen.items():
+            mask = np.asarray(refit == pd.Timestamp(d))
+            for s in members:
+                W[mask, seeds.index(s)] = 1.0 / len(members)
+            picked[mask] = ",".join(str(s) for s in members)
+        absent = pd.DatetimeIndex(pd.unique(refit[W.sum(axis=1) == 0]))
+        if len(absent):
+            raise ValueError(f"재추정일 {[d.date().isoformat() for d in absent]} 에 고른 시드가 없습니다")
+    P = np.einsum("ns,nsk->nk", W, probs)
     regime = switching_regimes(P, threshold)
     out = pd.DataFrame({"regime": regime, "label": [state_label(k, n_states) for k in regime]}, index=idx)
     for k, c in enumerate(prob_cols):
         out[c] = P[:, k]
     out["raw_regime"] = P.argmax(axis=1)
     out["refit_date"] = tables[seeds[0]].loc[idx, "refit_date"]
+    if picked is not None:
+        out["selected_seeds"] = picked
     if all("ref_regime" in t.columns for t in tables.values()):
         refs = np.column_stack([tables[s].loc[idx, "ref_regime"].to_numpy(dtype=int) for s in seeds])
-        out["ref_regime"] = np.array([np.bincount(r, minlength=n_states).argmax() for r in refs])  # 다수결
+        votes = np.stack([((refs == k) * W).sum(axis=1) for k in range(n_states)], axis=1)
+        out["ref_regime"] = votes.argmax(axis=1)  # (고른) 시드 다수결, 동률이면 bull
     if len(seeds) > 1:
         by_seed = np.column_stack([switching_regimes(tables[s].loc[idx, prob_cols].to_numpy(dtype=float), threshold)
                                    for s in seeds])
         for j, s in enumerate(seeds):
             out[f"regime_seed{s}"] = by_seed[:, j]
-        out["agreement"] = (by_seed == regime[:, None]).mean(axis=1)
+        out["agreement"] = ((by_seed == regime[:, None]) * W).sum(axis=1)
     out.index.name = "date"
+    return out
+
+
+def seed_scores(tuning: Optional[pd.DataFrame], mamba_log: Optional[pd.DataFrame]) -> Tuple[pd.DataFrame, str, bool]:
+    """시드를 고를 재추정별 검증 점수: (seed · refit_date · 점수 열 · 고른 시드의 정보 열 표, 점수 열 이름, 클수록 좋은가).
+
+    검증 (dynamic_tuning 이 있음)  각 시드가 고른 후보의 검증 구간 score → valid_score (클수록 좋음), 그 후보의
+                                    jump_penalty · mamba_lr · valid_start · valid_end 도 함께
+    그 밖 (--encoder mamba)         Mamba early stopping 검증 손실 valid_loss (작을수록 좋음)
+    """
+    if tuning is not None and len(tuning) and {"selected", "score"} <= set(tuning.columns):
+        sel = tuning.loc[tuning["selected"].astype(bool)]
+        cols = ["seed", "refit_date", "score", "valid_start", "valid_end", "jump_penalty", "mamba_lr"]
+        return sel[[c for c in cols if c in sel.columns]].rename(columns={"score": "valid_score"}), "valid_score", True
+    if mamba_log is not None and len(mamba_log) and "valid_loss" in mamba_log.columns:
+        cols = ["seed", "refit_date", "valid_loss", "mamba_lr"]
+        return mamba_log[[c for c in cols if c in mamba_log.columns]], "valid_loss", False
+    raise ValueError("시드를 고를 검증 점수가 없습니다: --seed-mode best 에는 검증 (--no-dynamic 이 아님) 또는 "
+                     "--encoder mamba (Mamba 검증 손실) 가 필요합니다")
+
+
+def select_seeds(scores: pd.DataFrame, column: str, maximize: bool, k: int, seeds: Sequence[int],
+                 dates: Sequence) -> Tuple[Dict[pd.Timestamp, List[int]], pd.DataFrame]:
+    """재추정일마다 검증 점수 상위 k 개 시드 (같은 점수면 앞 시드, NaN 은 맨 뒤).
+
+    Returns: ({재추정일: 순위 순 시드 목록}, 선택표). 선택표는 재추정일 × 순위(rank 1..k) 마다 selected_seed · <column> ·
+    고른 시드의 다른 점수 열 (jump_penalty 등) · 모든 시드의 점수 <column>_seed<s> 이다.
+    """
+    seeds = list(seeds)
+    if not 1 <= k <= len(seeds):
+        raise ValueError(f"--best-k ({k}) 는 1 이상 시드 수({len(seeds)}) 이하여야 합니다")
+    dates = pd.DatetimeIndex(pd.to_datetime(pd.Index(dates))).unique()
+    tables = {}
+    for s in seeds:
+        tab = scores.loc[scores["seed"] == s]
+        tab = tab.set_index(pd.DatetimeIndex(pd.to_datetime(tab["refit_date"]))).drop(columns=["refit_date", "seed"])
+        tab = tab[~tab.index.duplicated(keep="last")]
+        absent = dates.difference(tab.index)
+        if len(absent):
+            raise ValueError(f"시드 {s} 에 재추정일 {[d.date().isoformat() for d in absent]} 의 검증 점수({column})가 "
+                             "없습니다")
+        tables[s] = tab.loc[dates]
+    vals = np.column_stack([tables[s][column].to_numpy(dtype=float) for s in seeds])
+    vals = np.where(np.isnan(vals), -np.inf if maximize else np.inf, vals)
+    order = np.argsort(-vals if maximize else vals, axis=1, kind="stable")[:, :k]  # 같은 점수면 앞 시드
+    chosen = {d: [seeds[j] for j in order[i]] for i, d in enumerate(dates)}
+    rows = []
+    for d, members in chosen.items():
+        for r, s in enumerate(members, start=1):
+            row = tables[s].loc[[d]].copy()
+            row.insert(0, "selected_seed", s)
+            row.insert(0, "rank", r)
+            rows.append(row)
+    selection = pd.concat(rows)
+    for s in seeds:
+        selection[f"{column}_seed{s}"] = tables[s].loc[selection.index, column].to_numpy()
+    selection.index.name = "refit_date"
+    return chosen, selection
+
+
+def pick_seeds(tables: Dict[int, pd.DataFrame], tuning: Optional[pd.DataFrame], mamba_log: Optional[pd.DataFrame],
+               k: int) -> Tuple[Dict[pd.Timestamp, List[int]], pd.DataFrame]:
+    """시드별 국면표 · 검증 기록 → 재추정마다 고른 상위 k 개 시드와 선택표 (``seed_scores`` → ``select_seeds``)."""
+    scores, column, maximize = seed_scores(tuning, mamba_log)
+    seeds = list(tables)
+    dates = pd.unique(pd.DatetimeIndex(tables[seeds[0]]["refit_date"]))
+    return select_seeds(scores, column, maximize, k, seeds, dates)
+
+
+def stack_seed_regimes(tables: Dict[int, pd.DataFrame], n_states: int = 2) -> pd.DataFrame:
+    """시드별 국면표 → 세로로 이은 표 (seed · prob_k · refit_date [· ref_regime]), seed_regimes.csv 로 저장한다."""
+    cols = [f"prob_{k}" for k in range(n_states)] + ["refit_date", "ref_regime"]
+    parts = [t[[c for c in cols if c in t.columns]].assign(seed=s) for s, t in tables.items()]
+    out = pd.concat(parts)
+    out = out[["seed"] + [c for c in out.columns if c != "seed"]]
+    out.index.name = "date"
+    return out
+
+
+def unstack_seed_regimes(frame: pd.DataFrame) -> Dict[int, pd.DataFrame]:
+    out = {}
+    for s, grp in frame.groupby("seed", sort=False):
+        t = grp.drop(columns="seed").copy()
+        t["refit_date"] = pd.to_datetime(t["refit_date"])
+        out[int(s)] = t
     return out
 
 
@@ -124,19 +247,43 @@ def _concat(parts: Sequence[Optional[pd.DataFrame]]) -> Optional[pd.DataFrame]:
     return pd.concat(parts, ignore_index=True) if parts else None
 
 
+def combine_forecast(cfg: DualRegimeConfig, tables: Dict[int, pd.DataFrame], tuning: Optional[pd.DataFrame],
+                     mamba_log: Optional[pd.DataFrame]) -> Tuple[pd.DataFrame, Optional[pd.DataFrame]]:
+    """시드별 국면표 → (자산 국면표, 선택표). seed_mode best 면 재추정마다 검증 상위 best_k 개 시드만 평균한다."""
+    chosen = selection = None
+    if cfg.best_seeds:
+        if len(tables) < 2:
+            raise ValueError("--seed-mode best 에는 시드가 2개 이상 필요합니다")
+        if cfg.best_k >= len(tables):
+            raise ValueError(f"--best-k ({cfg.best_k}) 는 시드 수({len(tables)})보다 작아야 합니다 "
+                             "(시드를 모두 고르면 ensemble 과 같습니다)")
+        chosen, selection = pick_seeds(tables, tuning, mamba_log, cfg.best_k)
+    return combine_seeds(tables, cfg.switch_threshold, cfg.n_states, chosen), selection
+
+
 def assemble(cfg: DualRegimeConfig, asset: str, runs: Dict[int, Dict[str, Any]]) -> AssetForecast:
     seeds = list(runs)
     valid = [r["valid_regimes"].assign(seed=s) for s, r in runs.items() if r.get("valid_regimes") is not None]
+    tables = {s: r["regimes"] for s, r in runs.items()}
+    tuning = _concat([r["tuning"] for r in runs.values()])
+    mamba_log = _concat([r["mamba_log"] for r in runs.values()])
+    regimes, selection = combine_forecast(cfg, tables, tuning, mamba_log)
+    if selection is not None:
+        n = selection.groupby(level=0)["selected_seed"].apply(list)
+        logger.info("%s: top %d of %d seeds per refit, last refit %s -> seeds %s", asset, cfg.best_k, len(seeds),
+                    n.index[-1].date(), n.iloc[-1])
     return AssetForecast(
         asset=asset,
-        regimes=combine_seeds({s: r["regimes"] for s, r in runs.items()}, cfg.switch_threshold, cfg.n_states),
+        regimes=regimes,
         features=runs[seeds[0]]["features"],
         params=_concat([r["params"] for r in runs.values()]),
-        tuning=_concat([r["tuning"] for r in runs.values()]),
+        tuning=tuning,
         valid_regimes=pd.concat(valid) if valid else None,
-        mamba_log=_concat([r["mamba_log"] for r in runs.values()]),
+        mamba_log=mamba_log,
         tuning_mamba_log=_concat([r["tuning_mamba_log"] for r in runs.values()]),
         seeds=seeds,
+        seed_regimes=stack_seed_regimes(tables, cfg.n_states) if len(seeds) > 1 else None,
+        selection=selection,
     )
 
 
@@ -227,7 +374,8 @@ def run_forecasts(cfg: DualRegimeConfig, universe: Universe,
     jobs: Dict[Tuple[str, int], Tuple[Callable, tuple]] = {}
     for i, (asset, seed) in enumerate((a, s) for a in cfg.assets for s in seeds):
         device = cfg.asset_devices[i % len(cfg.asset_devices)] if cfg.asset_devices else None
-        jobs[(asset, seed)] = (forecast_asset, (cfg, asset, universe.asset_frame(asset), seed, device, extra))
+        asset_extra = extra if not cfg.macro_assets or asset in cfg.macro_assets else None  # --macro-assets
+        jobs[(asset, seed)] = (forecast_asset, (cfg, asset, universe.asset_frame(asset), seed, device, asset_extra))
     results = run_jobs(jobs, cfg.asset_workers)
     return {a: assemble(cfg, a, {s: results[(a, s)] for s in seeds}) for a in cfg.assets}
 
@@ -243,29 +391,61 @@ def save_forecast(fc: AssetForecast, out_dir: str) -> None:
                             ("refit_params.csv", fc.params, False), ("dynamic_tuning.csv", fc.tuning, False),
                             ("dynamic_valid_regimes.csv", fc.valid_regimes, True),
                             ("mamba_train_log.csv", fc.mamba_log, False),
-                            ("dynamic_mamba_train_log.csv", fc.tuning_mamba_log, False)):
+                            ("dynamic_mamba_train_log.csv", fc.tuning_mamba_log, False),
+                            ("seed_regimes.csv", fc.seed_regimes, True), ("seed_selection.csv", fc.selection, True)):
         if df is not None:
             df.to_csv(os.path.join(folder, name), index=index, encoding="utf-8-sig")
 
 
-def load_forecasts(folder: str, assets: Sequence[str], threshold: Optional[float],
-                   n_states: int = 2) -> Dict[str, AssetForecast]:
-    """이전 실행(``out_dir``)의 assets/<자산>/regimes.csv 를 읽는다. 국면은 지금 설정의 전환 기준으로 확률에서 다시 만든다."""
+def _read_csv(path: str, dates: Sequence[str] = (), index_col=None) -> Optional[pd.DataFrame]:
+    if not os.path.exists(path):
+        return None
+    df = pd.read_csv(path, index_col=index_col, parse_dates=[0] if index_col is not None else False,
+                     encoding="utf-8-sig")
+    for c in dates:
+        if c in df.columns:
+            df[c] = pd.to_datetime(df[c])
+    return df
+
+
+def load_forecasts(folder: str, assets: Sequence[str], cfg: DualRegimeConfig) -> Dict[str, AssetForecast]:
+    """이전 실행(``out_dir``)의 assets/<자산>/ 국면을 읽는다 (--regimes-from).
+
+    시드가 여러 개였던 실행은 seed_regimes.csv (시드별 확률) 와 검증 기록 (dynamic_tuning.csv · mamba_train_log.csv) 으로
+    지금 설정 (--seed-mode · --best-k · 전환 기준) 대로 시드를 다시 합친다. 시드가 하나였으면 regimes.csv 확률에 지금
+    설정의 전환 기준만 다시 적용한다.
+    """
     out = {}
+    n_states = cfg.n_states
+    prob_cols = [f"prob_{k}" for k in range(n_states)]
     for a in assets:
-        path = os.path.join(folder, "assets", a, "regimes.csv")
+        base = os.path.join(folder, "assets", a)
+        path = os.path.join(base, "regimes.csv")
         if not os.path.exists(path):
             raise FileNotFoundError(f"{path} 가 없습니다 (--regimes-from 폴더에 자산 {a} 의 국면이 필요합니다)")
-        reg = pd.read_csv(path, index_col=0, parse_dates=[0], encoding="utf-8-sig")
-        reg.index.name = "date"
-        reg["refit_date"] = pd.to_datetime(reg["refit_date"])
-        prob_cols = [f"prob_{k}" for k in range(n_states)]
-        reg["regime"] = switching_regimes(reg[prob_cols].to_numpy(dtype=float), threshold)
-        reg["label"] = [state_label(k, n_states) for k in reg["regime"]]
-        tuning = None
-        tpath = os.path.join(folder, "assets", a, "dynamic_tuning.csv")
-        if os.path.exists(tpath):
-            tuning = pd.read_csv(tpath, parse_dates=["refit_date"], encoding="utf-8-sig")
-        out[a] = AssetForecast(asset=a, regimes=reg, tuning=tuning)
-        logger.info("loaded %s regimes: %d days (%s ~ %s)", a, len(reg), reg.index[0].date(), reg.index[-1].date())
+        tuning = _read_csv(os.path.join(base, "dynamic_tuning.csv"), ("refit_date", "valid_start", "valid_end"))
+        mamba_log = _read_csv(os.path.join(base, "mamba_train_log.csv"), ("refit_date",))
+        stacked = _read_csv(os.path.join(base, "seed_regimes.csv"), ("refit_date",), index_col=0)
+        selection = seed_regimes = None
+        seeds: List[int] = []
+        if stacked is not None:
+            stacked.index.name = "date"
+            tables = unstack_seed_regimes(stacked)
+            seeds = list(tables)
+            reg, selection = combine_forecast(cfg, tables, tuning, mamba_log)
+            seed_regimes = stacked
+        else:
+            if cfg.best_seeds:
+                raise ValueError(f"{base} 에 seed_regimes.csv 가 없어 시드를 다시 고를 수 없습니다 (시드가 하나였거나 "
+                                 "이 기능 이전 실행). --seed-mode best 없이 쓰거나 여러 시드로 다시 학습하세요")
+            reg = pd.read_csv(path, index_col=0, parse_dates=[0], encoding="utf-8-sig")
+            reg.index.name = "date"
+            reg["refit_date"] = pd.to_datetime(reg["refit_date"])
+            reg["regime"] = switching_regimes(reg[prob_cols].to_numpy(dtype=float), cfg.switch_threshold)
+            reg["label"] = [state_label(k, n_states) for k in reg["regime"]]
+        out[a] = AssetForecast(asset=a, regimes=reg, tuning=tuning, mamba_log=mamba_log, seeds=seeds,
+                               seed_regimes=seed_regimes, selection=selection)
+        logger.info("loaded %s regimes: %d days (%s ~ %s)%s", a, len(reg), reg.index[0].date(), reg.index[-1].date(),
+                    f", {len(seeds)} seeds" + (f" (top {cfg.best_k} per refit)" if selection is not None else "")
+                    if seeds else "")
     return out

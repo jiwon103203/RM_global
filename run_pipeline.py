@@ -19,6 +19,7 @@
     python run_pipeline.py data.csv --model sjm --feature-set extra --pin-features sortino_20 --hmm
     python run_pipeline.py sector.csv --relative-benchmark kospi.csv --backtest-ret relative
     python run_pipeline.py data.csv --extra-features macro.csv:VIX:log macro.csv:USDKRW:logdiff
+    python run_pipeline.py data.csv --macro DXY VIX CREDIT --macro-file macro.csv   # 카탈로그 매크로 변수 (--list-macro)
     python run_pipeline.py data.csv --feature-set extra --use-features sortino DD_20 vol-log
     python run_pipeline.py data.csv --inference
     python run_pipeline.py data.csv --encoder mamba --feature-set example --device cuda:0
@@ -70,6 +71,7 @@ from regime_jm.data_io import (RF_UNITS, align_to_index, load_series, parse_extr
 from regime_jm.dynamic import DynamicTuner, metric_columns, score_regimes
 from regime_jm.features import FEATURE_SETS, apply_transform, build_features, expand_feature_names
 from regime_jm.hmm_benchmark import run_rolling_hmm
+from regime_jm.macro import format_catalog, load_macro_features, merge_extra
 from regime_jm.regime_episodes import (compare_episode_paths, episode_metrics, episode_paths, extract_episodes,
                                        length_scenarios, rank_similar_episodes)
 from regime_jm.rolling import RollingJMResult, refit_schedule, run_rolling_jm, state_label
@@ -122,6 +124,10 @@ def prepare_features(cfg: PipelineConfig):
                           start=cfg.start, end=cfg.end)
     signal_col = resolve_signal_return(data, cfg.signal_ret)
     extra = load_extra_features(cfg.extra_features, cfg.input, data.index, cfg.date_col)
+    if cfg.macro:
+        macro_path = cfg.macro_file or cfg.input
+        extra = merge_extra(extra, load_macro_features(cfg.macro, macro_path, data.index,
+                                                       cfg.date_col if macro_path == cfg.input else None))
     use_context = cfg.encoder == "mamba" and cfg.mamba_warmup_context
     X = build_features(data[signal_col], cfg.feature_set, extra=extra, remove=cfg.remove_series,
                        warmup=cfg.warmup, return_context=use_context, keep=cfg.use_features)
@@ -1212,6 +1218,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--extra-features", nargs="+", action="extend", default=[], metavar="FILE:COL:TRANSFORM",
                    help="사용자 변수. 파일 생략 시 입력 파일의 열. 변환: none, log, diff_n, pct_n, logdiff_n, "
                         "zscore_w, ewm_hl, lag_n ('+' 로 연결)")
+    g.add_argument("--macro", nargs="+", action="extend", default=[], metavar="NAME[=COL][:TRANSFORM]",
+                   help="대표 글로벌 매크로 변수를 이름으로 추가 (예: DXY VIX PCR T10Y2Y CREDIT; 목록: --list-macro). "
+                        "열은 카탈로그 이름 · 소스 코드로 자동 인식, 변환은 카탈로그 기본값")
+    g.add_argument("--macro-file", help="--macro 변수를 읽을 파일 (기본: 입력 파일)")
+    g.add_argument("--list-macro", action="store_true", help="--macro 카탈로그를 출력하고 끝냄")
     g.add_argument("--remove-series", nargs="+", action="extend", default=[], metavar="NAME",
                    help="제거할 피처 계열(예: var DD-log) 또는 피처 이름")
     g.add_argument("--use-features", nargs="+", action="extend", default=[], metavar="NAME",
@@ -1356,6 +1367,8 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
     values["mamba_targets"] = tuple(values["mamba_targets"])
     values["mamba_loss_weights"] = tuple(values["mamba_loss_weights"] or ())
     values["use_features"] = tuple(values["use_features"])
+    values["macro"] = tuple(values["macro"])
+    values.pop("list_macro", None)
     values["dynamic_jump_penalty"] = tuple(values["dynamic_jump_penalty"] or ())
     values["dynamic_lr"] = tuple(values["dynamic_lr"] or ())
     values["separate_weights"] = tuple(tuple(w) for w in values["separate_weights"])
@@ -1412,6 +1425,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     level = logging.WARNING if args.quiet else logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=level, format=LOG_FORMAT, datefmt="%H:%M:%S")
     logging.getLogger("matplotlib").setLevel(logging.WARNING)
+    if args.list_macro:
+        print(format_catalog())
+        return 0
     if not (args.input or args.input_opt):
         parser.error("입력 파일이 필요합니다")
     try:

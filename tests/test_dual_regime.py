@@ -19,7 +19,7 @@ sys.path.insert(0, ROOT)
 
 import run_dual_regime  # noqa: E402
 from dual_regime.config import DualRegimeConfig  # noqa: E402
-from dual_regime.forecast import combine_seeds, forecast_asset  # noqa: E402
+from dual_regime.forecast import combine_seeds, forecast_asset, seed_scores, select_seeds  # noqa: E402
 from dual_regime.metrics import absolute_metrics, capture_ratios, drawdown, forecast_accuracy  # noqa: E402
 from dual_regime.portfolio import (BMDA_BMGA, BMDA_SP500, BUY_HOLD, RF_SP500, backtest_weights,  # noqa: E402
                                    strategy_weights)
@@ -28,7 +28,8 @@ from dual_regime.universe import ASSETS, RISK_FREE, load_universe  # noqa: E402
 from regime_jm import mamba_encoder  # noqa: E402
 from regime_jm.config import PipelineConfig  # noqa: E402
 from regime_jm.dynamic import DynamicTuner  # noqa: E402
-from regime_jm.features import build_features  # noqa: E402
+from regime_jm.features import apply_transform, build_features  # noqa: E402
+from regime_jm.macro import CATALOG, load_macro_features, parse_macro_spec, parse_macro_specs  # noqa: E402
 from regime_jm.rolling import run_rolling_jm, switching_regimes  # noqa: E402
 
 SMALL_ASSETS = ("LargeCap", "EAFE", "Treasury", "Gold")
@@ -381,6 +382,201 @@ def test_cli_errors(universe_csv, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 시드 선택 (--seed-mode best --best-k)
+# ---------------------------------------------------------------------------
+
+def _seed_tables():
+    """시드 3개 · 재추정 2번 (각 3일) 의 국면표."""
+    idx = pd.bdate_range("2020-01-01", periods=6)
+    refit = [idx[0]] * 3 + [idx[3]] * 3
+    bear = {0: [0.1, 0.9, 0.9, 0.1, 0.1, 0.1], 1: [0.2, 0.2, 0.8, 0.9, 0.9, 0.2], 2: [0.9, 0.9, 0.9, 0.3, 0.95, 0.4]}
+    refs = {0: [0, 1, 1, 0, 0, 0], 1: [0, 0, 1, 1, 1, 0], 2: [1, 1, 1, 0, 1, 0]}
+    return idx, {s: pd.DataFrame({"prob_0": 1 - np.array(b), "prob_1": b, "refit_date": refit,
+                                  "ref_regime": refs[s]}, index=idx) for s, b in bear.items()}
+
+
+def test_combine_seeds_with_chosen_seeds():
+    """재추정마다 고른 시드의 확률만 평균 → 전환 기준. agreement · ref_regime 도 고른 시드 안에서."""
+    idx, tables = _seed_tables()
+    c = combine_seeds(tables, 0.7, chosen={idx[0]: [2, 0], idx[3]: [1]})
+    np.testing.assert_allclose(c["prob_1"], [0.5, 0.9, 0.9, 0.9, 0.9, 0.2])
+    assert list(c["selected_seeds"]) == ["2,0"] * 3 + ["1"] * 3
+    assert list(c["regime"]) == [0, 1, 1, 1, 1, 0]
+    np.testing.assert_allclose(c["agreement"], [0.5, 1, 1, 1, 1, 1])  # 첫날: 시드 2 만 bear
+    assert list(c["ref_regime"]) == [0, 1, 1, 1, 1, 0]  # 첫날 0:1 동률 → bull
+    assert {"regime_seed0", "regime_seed1", "regime_seed2"} <= set(c.columns)
+    # 모든 시드를 고르면 ensemble 과 같다
+    full = combine_seeds(tables, 0.7, chosen={idx[0]: [0, 1, 2], idx[3]: [0, 1, 2]})
+    pd.testing.assert_frame_equal(full.drop(columns="selected_seeds"), combine_seeds(tables, 0.7))
+    with pytest.raises(ValueError, match="고른 시드가 없습니다"):
+        combine_seeds(tables, 0.7, chosen={idx[0]: [0]})
+
+
+def test_select_seeds_ranks_by_validation_score():
+    idx, _ = _seed_tables()
+    d0, d1 = idx[0], idx[3]
+    tuning = pd.DataFrame({
+        "seed": [0, 0, 1, 1, 2, 2] * 2,
+        "refit_date": [d0] * 6 + [d1] * 6,
+        "jump_penalty": [10.0, 50.0] * 6,
+        "score": [0.5, 0.2, 0.9, 1.1, 0.5, 0.4,    # d0: 시드 1 (1.1), 0 · 2 동점 0.5 → 앞 시드 0
+                  0.1, np.nan, np.nan, 0.3, 0.2, 0.0],  # d1: 시드 1 (0.3), 2 (0.2), 0 (0.1)
+        "selected": [True, False, False, True, True, False, True, False, False, True, True, False],
+    })
+    scores, column, maximize = seed_scores(tuning, None)
+    assert column == "valid_score" and maximize
+    chosen, sel = select_seeds(scores, column, maximize, 2, [0, 1, 2], [d0, d1])
+    assert chosen == {d0: [1, 0], d1: [1, 2]}
+    assert list(sel["rank"]) == [1, 2, 1, 2] and list(sel["selected_seed"]) == [1, 0, 1, 2]
+    assert list(sel["jump_penalty"]) == [50.0, 10.0, 50.0, 10.0]  # 고른 시드가 그 재추정에서 고른 λ
+    np.testing.assert_allclose(sel.loc[d1, "valid_score_seed0"], 0.1)
+    # NaN 점수는 맨 뒤, Mamba 검증 손실은 작을수록 좋음
+    log = pd.DataFrame({"seed": [0, 1, 2], "refit_date": [d0] * 3, "valid_loss": [0.3, np.nan, 0.1]})
+    scores, column, maximize = seed_scores(None, log)
+    assert column == "valid_loss" and not maximize
+    assert select_seeds(scores, column, maximize, 2, [0, 1, 2], [d0])[0] == {d0: [2, 0]}
+    with pytest.raises(ValueError, match="검증 점수"):
+        select_seeds(scores, column, maximize, 1, [0, 1, 2], [d0, d1])  # d1 점수 없음
+    with pytest.raises(ValueError, match="검증 점수가 없습니다"):
+        seed_scores(None, None)
+
+
+def test_cli_seed_mode_best(universe_csv, tmp_path):
+    args = [a for a in FAST_ARGS if a != "--discrete"] + ["--n-seeds", "3"]
+    out = tmp_path / "best"
+    assert run_dual_regime.main([universe_csv, "--out", str(out), "--seed-mode", "best", "--best-k", "2"] + args) == 0
+    reg = pd.read_csv(out / "assets" / "Gold" / "regimes.csv", index_col=0, parse_dates=True)
+    sel = pd.read_csv(out / "assets" / "Gold" / "seed_selection.csv", parse_dates=["refit_date"])
+    assert set(sel["rank"]) == {1, 2} and {"valid_score", "jump_penalty", "valid_score_seed2"} <= set(sel.columns)
+    for d, grp in sel.groupby("refit_date"):  # regimes 의 selected_seeds = 그 재추정의 순위 순 시드
+        expect = ",".join(str(x) for x in grp.sort_values("rank")["selected_seed"])
+        assert set(reg.loc[pd.to_datetime(reg["refit_date"]) == d, "selected_seeds"].astype(str)) == {expect}
+    stacked = pd.read_csv(out / "assets" / "Gold" / "seed_regimes.csv", index_col=0, parse_dates=True)
+    assert set(stacked["seed"]) == {0, 1, 2}
+    picked = pd.read_csv(out / "selected_seeds.csv", index_col=0)
+    assert list(picked.columns) == list(SMALL_ASSETS)
+    lam = pd.read_csv(out / "jump_penalties.csv", index_col=0, parse_dates=True)
+    gold = sel.groupby("refit_date")["jump_penalty"].mean()
+    np.testing.assert_allclose(lam["Gold"].to_numpy(), gold.to_numpy())  # 고른 시드의 λ 평균
+    state = json.load(open(out / "current_state.json"))
+    assert len(state["assets"]["LargeCap"]["selected_seeds"]) == 2 and state["seed_mode"].startswith("best")
+    perf = pd.read_csv(out / "performance.csv", index_col=0)
+
+    # --regimes-from: 저장된 시드별 확률로 다시 고름 → 같은 설정이면 같은 성과, ensemble 은 직접 학습한 ensemble 과 같음
+    again = tmp_path / "again"
+    assert run_dual_regime.main([universe_csv, "--out", str(again), "--regimes-from", str(out), "--seed-mode", "best",
+                                 "--best-k", "2"] + args) == 0
+    pd.testing.assert_frame_equal(pd.read_csv(again / "performance.csv", index_col=0), perf)
+    ens_from = tmp_path / "ens_from"
+    assert run_dual_regime.main([universe_csv, "--out", str(ens_from), "--regimes-from", str(out)] + args) == 0
+    ens = tmp_path / "ens"
+    assert run_dual_regime.main([universe_csv, "--out", str(ens)] + args) == 0
+    pd.testing.assert_frame_equal(pd.read_csv(ens_from / "performance.csv", index_col=0),
+                                  pd.read_csv(ens / "performance.csv", index_col=0))
+    assert not (ens / "assets" / "Gold" / "seed_selection.csv").exists()
+    assert (ens / "assets" / "Gold" / "seed_regimes.csv").exists()
+    # 오류: K >= 시드 수, best 없이 --best-k, 시드 하나, 검증 점수 없음 (--no-dynamic + --encoder none)
+    o = str(tmp_path / "err")
+    assert run_dual_regime.main([universe_csv, "--out", o, "--seed-mode", "best", "--best-k", "3"] + args) == 1
+    assert run_dual_regime.main([universe_csv, "--out", o, "--best-k", "2"] + args) == 1
+    assert run_dual_regime.main([universe_csv, "--out", o, "--seed-mode", "best"] + FAST_ARGS) == 1
+    assert run_dual_regime.main([universe_csv, "--out", o, "--seed-mode", "best", "--no-dynamic"] + args) == 1
+    assert run_dual_regime.main([universe_csv, "--out", o, "--regimes-from", str(ens), "--seed-mode", "best",
+                                 "--best-k", "3"] + args) == 1
+
+
+def test_seed_mode_best_keeps_validation_with_one_candidate():
+    """best 면 λ 후보가 하나여도 시드를 고를 검증 점수를 남긴다 (ensemble 이면 검증 없이 고정)."""
+    cfg = DualRegimeConfig(input="u.csv", encoder="none", dynamic_jump_penalty=(30.0,), n_seeds=3, seed_mode="best",
+                           best_k=2).validate()
+    acfg = cfg.asset_config("Gold")
+    assert acfg.dynamic and acfg.dynamic_jump_penalty == (30.0,)
+    assert not DualRegimeConfig(input="u.csv", encoder="none", dynamic_jump_penalty=(30.0,)).asset_config("Gold").dynamic
+
+
+# ---------------------------------------------------------------------------
+# 글로벌 매크로 변수 (--macro)
+# ---------------------------------------------------------------------------
+
+def _macro_frame(idx, seed=3):
+    rng = np.random.default_rng(seed)
+    n = len(idx)
+    return pd.DataFrame({"date": idx, "DX-Y.NYB": 90 * np.exp(np.cumsum(rng.normal(0, 0.004, n))),
+                         "VIXCLS": 15 + np.abs(np.cumsum(rng.normal(0, 0.5, n))),
+                         "MyPutCall": 0.9 + 0.1 * rng.standard_normal(n),
+                         "PCR_EQUITY": 0.6 + 0.05 * rng.standard_normal(n)})
+
+
+def test_macro_spec_parsing():
+    assert parse_macro_spec("DXY").feature_name == "DXY[logdiff_21]"
+    spec = parse_macro_spec("vix:log+zscore_252")
+    assert spec.name == "VIX" and spec.feature_name == "VIX[log+zscore_252]" and spec.column is None
+    spec = parse_macro_spec("PCR=PCR_BBG:none")
+    assert spec.column == "PCR_BBG" and spec.feature_name == "PCR"
+    assert parse_macro_spec("pcr-equity").name == "PCR_EQUITY"
+    with pytest.raises(ValueError, match="알 수 없는 매크로"):
+        parse_macro_spec("BITCOIN")
+    with pytest.raises(ValueError, match="변환"):
+        parse_macro_spec("VIX:sqrt")
+    with pytest.raises(ValueError, match="두 번"):
+        parse_macro_specs(["VIX", "VIX:log"])
+    assert {"DXY", "VIX", "PCR", "T10Y2Y", "CREDIT"} <= set(CATALOG)
+    assert all(v.source.split(":")[0] in ("fred", "yahoo", "cboe") for v in CATALOG.values())
+
+
+def test_load_macro_features(tmp_path):
+    idx = pd.bdate_range("2015-01-01", periods=300)
+    raw = _macro_frame(idx)
+    path = tmp_path / "macro.csv"
+    raw.to_csv(path, index=False)
+    days = pd.bdate_range("2015-01-01", periods=300)
+    out = load_macro_features(["DXY", "VIX:none", "PCR=myputcall", "PCR_EQUITY"], str(path), days)
+    assert list(out.columns) == ["DXY[logdiff_21]", "VIX", "PCR[ewm_5]", "PCR_EQUITY[ewm_5]"]  # 소스 코드 열 자동 인식
+    s = pd.Series(raw["DX-Y.NYB"].to_numpy(), index=idx)
+    pd.testing.assert_series_equal(out["DXY[logdiff_21]"], apply_transform(s, "logdiff_21"), check_names=False,
+                                   check_freq=False)
+    # 인과성: t 일 이후 값을 바꿔도 t 일까지는 같다
+    raw2 = raw.copy()
+    raw2.loc[150:, "VIXCLS"] *= 3
+    raw2.to_csv(tmp_path / "macro2.csv", index=False)
+    out2 = load_macro_features(["DXY", "VIX:none", "PCR=myputcall", "PCR_EQUITY"], str(tmp_path / "macro2.csv"), days)
+    pd.testing.assert_frame_equal(out.iloc[:150], out2.iloc[:150])
+    # 부분 일치는 쓰지 않는다 (PCR 을 PCR_EQUITY 열로 잘못 읽지 않음)
+    with pytest.raises(KeyError, match="PCR=열이름"):
+        load_macro_features(["PCR"], str(path), days)
+    # 마지막 관측이 데이터 끝보다 31일 넘게 이르면 오류
+    with pytest.raises(ValueError, match="마지막 관측"):
+        load_macro_features(["VIX"], str(path), pd.bdate_range("2015-01-01", periods=400))
+
+
+def test_cli_macro(universe_csv, tmp_path):
+    uni = pd.read_csv(universe_csv, index_col=0, parse_dates=True)
+    macro = tmp_path / "macro.csv"
+    _macro_frame(uni.index).to_csv(macro, index=False)
+    out = tmp_path / "out"
+    assert run_dual_regime.main([universe_csv, "--out", str(out), "--macro", "DXY", "VIX", "--macro-file", str(macro),
+                                 "--macro-assets", "LargeCap,Gold"] + FAST_ARGS) == 0
+    for a in SMALL_ASSETS:
+        cols = pd.read_csv(out / "assets" / a / "features.csv", index_col=0).columns
+        assert (("DXY[logdiff_21]" in cols and "VIX[log]" in cols) == (a in ("LargeCap", "Gold"))), a
+        assert len(cols) == (14 if a in ("LargeCap", "Gold") else 12)
+    cfg = json.load(open(out / "run_config.json"))
+    assert cfg["macro"] == ["DXY", "VIX"] and cfg["macro_assets"] == ["LargeCap", "Gold"]
+    # 유니버스 파일에 매크로 열이 있으면 --macro-file 없이
+    merged = tmp_path / "universe_macro.csv"
+    uni.join(_macro_frame(uni.index).set_index("date").rename(columns={"VIXCLS": "VIX"})).to_csv(merged)
+    out2 = tmp_path / "out2"
+    assert run_dual_regime.main([str(merged), "--out", str(out2), "--macro", "VIX:diff_5"] + FAST_ARGS) == 0
+    assert "VIX[diff_5]" in pd.read_csv(out2 / "assets" / "EAFE" / "features.csv", index_col=0).columns
+    o = str(tmp_path / "err")
+    assert run_dual_regime.main([universe_csv, "--out", o, "--macro", "VIX"] + FAST_ARGS) == 1  # 유니버스에 VIX 없음
+    assert run_dual_regime.main([universe_csv, "--out", o, "--macro-assets", "LargeCap"] + FAST_ARGS) == 1
+    assert run_dual_regime.main([universe_csv, "--out", o, "--macro", "VIX", "--macro-file", str(macro),
+                                 "--macro-assets", "Bitcoin"] + FAST_ARGS) == 1
+    assert run_dual_regime.main(["--list-macro"]) == 0
+
+
+# ---------------------------------------------------------------------------
 # Mamba 경로 (CPU GRU 백본)
 # ---------------------------------------------------------------------------
 
@@ -424,6 +620,22 @@ def test_cli_mamba_multi_seed(cpu_mamba, universe_csv, tmp_path):
     assert (out / "assets" / "Treasury" / "dynamic_mamba_train_log.csv").exists()
 
 
+def test_cli_mamba_best_seeds_by_valid_loss(cpu_mamba, universe_csv, tmp_path):
+    """--no-dynamic --encoder mamba --seed-mode best: Mamba 검증 손실이 작은 시드부터 고른다."""
+    out = tmp_path / "out"
+    args = [a for a in FAST_ARGS]
+    args[args.index("--encoder") + 1] = "mamba"
+    args += ["--n-seeds", "3", "--mamba-seq-len", "10", "--mamba-d-model", "4", "--mamba-epochs", "2",
+             "--mamba-patience", "1", "--mamba-batch-size", "256", "--no-dynamic", "--seed-mode", "best", "--best-k", "2"]
+    assert run_dual_regime.main([universe_csv, "--out", str(out)] + args) == 0
+    sel = pd.read_csv(out / "assets" / "EAFE" / "seed_selection.csv", parse_dates=["refit_date"])
+    log = pd.read_csv(out / "assets" / "EAFE" / "mamba_train_log.csv", parse_dates=["refit_date"])
+    assert "valid_loss" in sel.columns
+    for d, grp in log.groupby("refit_date"):
+        best = grp.sort_values(["valid_loss", "seed"], kind="stable")["seed"].tolist()[:2]
+        assert sel.loc[sel["refit_date"] == d].sort_values("rank")["selected_seed"].tolist() == best
+
+
 def test_cli_mamba_without_gpu_fails_cleanly(monkeypatch, universe_csv, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     args = [a for a in FAST_ARGS]
@@ -465,3 +677,27 @@ def test_download_spec_blend_excess_and_splice():
     np.testing.assert_allclose(ret.loc[idx[4:]], c_ret.loc[idx[4:]] - 0.0002)
     # 뒤 구간이 먼저 시작하면 앞 구간은 쓰지 않는다
     np.testing.assert_allclose(dl.asset_level(close, dl.parse_spec("C>A"), rf).to_numpy(), close["A"].to_numpy())
+
+
+def test_download_cboe_and_macro_offline():
+    """Cboe 풋/콜 CSV 파싱 (머리말 · 통합 아카이브 열 고르기) 과 매크로 표 조립. 네트워크 없음."""
+    dl = _download_module()
+    single = ("Cboe disclaimer,,,,\n, PRODUCT: TOTAL,,EXCHANGE: Cboe,\nDATE,CALLS,PUTS,TOTAL,P/C Ratio\n"
+              "11/1/2006,1401036,1271445,2672481,0.91\n10/02/2019, 2830814, 3591241, 6422055, 1.27\n")
+    s = dl.parse_cboe_csv(single, "total")
+    assert list(s.index) == [pd.Timestamp("2006-11-01"), pd.Timestamp("2019-10-02")] and list(s) == [0.91, 1.27]
+    archive = ('Cboe disclaimer,,,,\nCboe PUT/CALL RATIO ARCHIVE,,,,\nDATE,TOTAL VOLUME P/C RATIO,INDEX P/C RATIO,'
+               'EQUITY P/C RATIO,"long disclaimer\nsecond line"\n9/27/1995,0.79,,\n10/21/2003,0.7,1.27,0.59\n')
+    assert list(dl.parse_cboe_csv(archive, "equity")) == [0.59]
+    assert list(dl.parse_cboe_csv(archive, "total")) == [0.79, 0.7]
+    assert dl.parse_macro_names(["DXY,vix", "VIX", "pcr"]) == ["DXY", "VIX", "PCR"]
+    assert dl.parse_macro_names(["all"]) == list(CATALOG)
+
+    idx = pd.bdate_range("2020-01-01", periods=5)
+    fetch = {"fred": lambda code: pd.Series([1.0, 2, 3, 4, 5], index=idx, name=code),
+             "yahoo": lambda tickers, start, end: pd.DataFrame({t: [10.0, 11, np.nan, 12, 13] for t in tickers},
+                                                               index=idx),
+             "cboe": lambda kind: pd.Series([0.8, 0.9], index=idx[[0, 2]])}
+    table = dl.download_macro(["VIX", "DXY", "PCR"], "2020-01-02", None, fetch=fetch)
+    assert list(table.columns) == ["VIX", "DXY", "PCR"] and table.index[0] == idx[1]
+    assert np.isnan(table.loc[idx[2], "DXY"]) and table.loc[idx[2], "PCR"] == 0.9

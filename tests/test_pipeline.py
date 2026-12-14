@@ -694,6 +694,28 @@ def test_seed_workers_errors_and_options(files, tmp_path):
     assert dict(os.environ) == before
 
 
+def test_cli_macro(files, tmp_path):
+    """--macro: 카탈로그 이름으로 열을 찾고 기본 변환을 적용해 피처에 더한다 (--extra-features 와 같은 값)."""
+    base = [files["asset"], "--discrete", "--train-window", "400", "--min-train", "250", "--n-init", "2",
+            "--delays", "1", "--no-plots", "-q"]
+    out = tmp_path / "macro"
+    assert run_pipeline.main([*base, "--out", str(out), "--macro", "VIX", "vix:diff_5",
+                              "--macro-file", files["macro"]]) == 0
+    feats = pd.read_csv(out / "features.csv", index_col=0)
+    assert feats.columns.tolist()[-2:] == ["VIX[log]", "VIX[diff_5]"]  # VIX 기본 변환 = log
+    ref = tmp_path / "extra"
+    assert run_pipeline.main([*base, "--out", str(ref), "--extra-features", f"{files['macro']}:VIX:log"]) == 0
+    np.testing.assert_allclose(feats["VIX[log]"], pd.read_csv(ref / "features.csv", index_col=0)["VIX[log]"])
+    cfg = json.loads((out / "run_config.json").read_text(encoding="utf-8"))
+    assert cfg["macro"] == ["VIX", "vix:diff_5"] and cfg["macro_file"] == files["macro"]
+    assert run_pipeline.main([*base, "--out", str(tmp_path / "e1"), "--macro", "NOPE",
+                              "--macro-file", files["macro"]]) == 1
+    assert run_pipeline.main([*base, "--out", str(tmp_path / "e2"), "--macro", "DXY",
+                              "--macro-file", files["macro"]]) == 1  # 열 없음
+    assert run_pipeline.main([*base, "--out", str(tmp_path / "e3"), "--macro-file", files["macro"]]) == 1
+    assert run_pipeline.main(["--list-macro"]) == 0
+
+
 def test_cli_multi_seed(files, tmp_path):
     base = [files["asset"], "--out", str(tmp_path), "--discrete", "--train-window", "400", "--min-train", "250",
             "--n-init", "2", "--delays", "1,2", "--no-plots", "-q"]

@@ -14,6 +14,8 @@
     python run_dual_regime.py universe.csv --device cuda:0
     python run_dual_regime.py universe.csv --asset-workers 4 --asset-devices cuda:0,cuda:1
     python run_dual_regime.py universe.csv --n-seeds 5 --asset-workers 10
+    python run_dual_regime.py universe.csv --n-seeds 10 --seed-mode best --best-k 3  # 재추정마다 검증 상위 3개 시드만 평균
+    python run_dual_regime.py universe.csv --macro DXY VIX CREDIT --macro-file macro.csv  # 글로벌 매크로 변수 추가
     python run_dual_regime.py universe.csv --encoder none                     # Mamba 없이 12개 피처 → Jump Model (CPU)
     python run_dual_regime.py universe.csv --regimes-from out_dual --out out_dual_tc --smoothing-window 21
 """
@@ -33,6 +35,7 @@ from dual_regime.pipeline import run_dual_regime
 from regime_jm.config import DYNAMIC_METRICS
 from regime_jm.data_io import RF_UNITS
 from regime_jm.features import FEATURE_SETS
+from regime_jm.macro import format_catalog
 
 logger = logging.getLogger("dual_regime")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -92,6 +95,14 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--warmup", type=int, default=d.warmup, help="피처 앞에서 버릴 행 수")
     g.add_argument("--extra-features", nargs="+", action="extend", default=[], metavar="FILE:COL:TRANSFORM",
                    help="(선택) 모든 자산 피처에 더할 사용자 변수 (예: macro.csv:VIX:logdiff). 기본: 없음 (12개만)")
+    g.add_argument("--macro", nargs="+", action="extend", default=[], metavar="NAME[=COL][:TRANSFORM]",
+                   help="(선택) 대표 글로벌 매크로 변수를 이름으로 추가 (예: DXY VIX PCR T10Y2Y CREDIT; 목록: --list-macro). "
+                        "열은 카탈로그 이름 · 소스 코드로 자동 인식, 변환은 카탈로그 기본값 (NAME:변환 으로 변경)")
+    g.add_argument("--macro-file", help="--macro 변수를 읽을 파일 (기본: 유니버스 파일). "
+                                        "scripts/download_dual_regime_data.py --macro 로 만들 수 있음")
+    g.add_argument("--macro-assets", type=_str_list, default=[], metavar="ASSETS",
+                   help="--macro · --extra-features 를 더할 자산 (콤마, 예: LargeCap). 기본: 모든 자산")
+    g.add_argument("--list-macro", action="store_true", help="--macro 카탈로그를 출력하고 끝냄")
 
     g = p.add_argument_group("국면 모델 (RegimeMamba)")
     g.add_argument("--encoder", choices=("mamba", "none"), default=d.encoder,
@@ -104,6 +115,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--seed", type=int, default=d.seed)
     g.add_argument("--n-seeds", type=int, default=d.n_seeds, help="시드 수 (상태 확률을 평균)")
     g.add_argument("--seeds", type=_int_list, help="시드 목록 (콤마, --n-seeds 대신)")
+    g.add_argument("--seed-mode", choices=("ensemble", "best"), default=d.seed_mode,
+                   help="ensemble: 모든 시드의 상태 확률 평균 / best: 재추정마다 검증 성과 상위 --best-k 개 시드만 평균")
+    g.add_argument("--best-k", type=int, default=d.best_k, metavar="K",
+                   help="(--seed-mode best) 재추정마다 고를 검증 상위 시드 수 (시드 수보다 작게)")
     g.add_argument("--device", default=d.device, help="auto | cuda | cuda:N")
     g.add_argument("--mamba-seq-len", type=int, default=d.mamba_seq_len)
     g.add_argument("--mamba-warmup-context", action="store_true")
@@ -180,9 +195,11 @@ def config_from_args(args: argparse.Namespace) -> DualRegimeConfig:
         asset_columns=dict(v["asset_col"]), rf_col=v["rf_col"], rf_unit=v["rf_unit"], rf_const=v["rf_const"],
         asset_values=v["asset_values"], assets=assets, global_asset=v["global_asset"], start=v["start"],
         end=v["end"], feature_set=v["feature_set"], feature_return=v["feature_return"], warmup=v["warmup"],
-        extra_features=list(v["extra_features"]), encoder=v["encoder"], model=v["model"], cont=not v["discrete"],
+        extra_features=list(v["extra_features"]), macro=tuple(v["macro"]), macro_file=v["macro_file"],
+        macro_assets=tuple(v["macro_assets"]), encoder=v["encoder"], model=v["model"], cont=not v["discrete"],
         jump_penalty=v["jump_penalty"], n_init=v["n_init"], clip_mul=v["clip_mul"], seed=v["seed"],
-        n_seeds=v["n_seeds"], seeds=tuple(v["seeds"] or ()), device=v["device"],
+        n_seeds=v["n_seeds"], seeds=tuple(v["seeds"] or ()), seed_mode=v["seed_mode"], best_k=v["best_k"],
+        device=v["device"],
         mamba_seq_len=v["mamba_seq_len"], mamba_warmup_context=v["mamba_warmup_context"],
         mamba_d_model=v["mamba_d_model"], mamba_d_state=v["mamba_d_state"], mamba_d_conv=v["mamba_d_conv"],
         mamba_expand=v["mamba_expand"], mamba_layers=v["mamba_layers"], mamba_dropout=v["mamba_dropout"],
@@ -210,6 +227,12 @@ def print_summary(result: Dict) -> None:
     with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 140):
         print(table.to_string())
     s = result["current_state"]
+    picked = result.get("selected_seeds")
+    if picked is not None and len(picked):
+        cfg = result["config"]
+        n_seeds = len(result["forecasts"][cfg.global_asset].seeds) or len(cfg.seed_list)
+        print(f"\n시드 선택 (재추정마다 검증 상위 {cfg.best_k}개 / {n_seeds}개, 마지막 재추정 "
+              f"{picked.index[-1].date()}): " + ", ".join(f"{a} [{v}]" for a, v in picked.iloc[-1].dropna().items()))
     sets = s["BMDA"] if s["global_regime"] == "bear" else s["BMGA"]
     print(f"\n[{s['asof']}] 다음 거래일 글로벌 국면: {s['global_regime']} (bear 확률 {s['global_prob_bear']:.1%}, "
           f"{s['days_in_global_regime']}일째), {'BMDA' if s['global_regime'] == 'bear' else 'BMGA'} = "
@@ -223,6 +246,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     level = logging.WARNING if args.quiet else logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=level, format=LOG_FORMAT, datefmt="%H:%M:%S")
     logging.getLogger("matplotlib").setLevel(logging.WARNING)
+    if args.list_macro:
+        print(format_catalog())
+        return 0
     if not (args.input or args.input_opt):
         parser.error("유니버스 파일이 필요합니다")
     try:

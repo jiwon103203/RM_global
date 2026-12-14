@@ -16,6 +16,8 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
+from regime_jm.macro import load_macro_features, merge_extra
+
 from . import plotting
 from .config import DualRegimeConfig
 from .forecast import AssetForecast, load_forecasts, run_forecasts, save_forecast
@@ -47,9 +49,13 @@ def slug(name: str) -> str:
 
 
 def selected_jump_penalties(forecasts: Dict[str, AssetForecast]) -> Optional[pd.DataFrame]:
-    """재추정 × 자산: 검증으로 고른 jump penalty λ* (시드 평균)."""
+    """재추정 × 자산: 검증으로 고른 jump penalty λ* (시드 평균, --seed-mode best 면 고른 시드의 평균)."""
     cols = {}
     for a, fc in forecasts.items():
+        if fc.selection is not None and "jump_penalty" in fc.selection.columns:
+            sel = fc.selection
+            cols[a] = sel.groupby(pd.to_datetime(sel.index))["jump_penalty"].mean()
+            continue
         t = fc.tuning
         if t is None or t.empty or "selected" not in t.columns:
             continue
@@ -58,6 +64,21 @@ def selected_jump_penalties(forecasts: Dict[str, AssetForecast]) -> Optional[pd.
     if not cols:
         return None
     out = pd.DataFrame(cols)
+    out.index.name = "refit_date"
+    return out
+
+
+def selected_seeds_table(forecasts: Dict[str, AssetForecast]) -> Optional[pd.DataFrame]:
+    """(--seed-mode best) 재추정 × 자산: 고른 시드 (검증 순위 순, 콤마)."""
+    cols = {}
+    for a, fc in forecasts.items():
+        if fc.selection is not None:
+            sel = fc.selection.sort_values("rank", kind="stable")
+            cols[a] = sel.groupby(pd.to_datetime(sel.index))["selected_seed"].agg(
+                lambda v: ",".join(str(int(x)) for x in v))
+    if not cols:
+        return None
+    out = pd.DataFrame(cols).sort_index()
     out.index.name = "refit_date"
     return out
 
@@ -106,6 +127,12 @@ def current_state(cfg: DualRegimeConfig, forecasts: Dict[str, AssetForecast], se
         "BMDA": [c for c in sets.bmda.columns if sets.bmda.at[t, c]] if not gb else [],
         "BMGA": [c for c in sets.bmga.columns if sets.bmga.at[t, c]] if gb else [],
     }
+    if cfg.best_seeds:
+        state["seed_mode"] = f"best (top {cfg.best_k} seeds per refit by validation score)"
+        for a in cfg.assets:
+            reg = forecasts[a].regimes
+            if "selected_seeds" in reg.columns:
+                state["assets"][a]["selected_seeds"] = [int(x) for x in str(reg.at[t, "selected_seeds"]).split(",")]
     for name in (BMDA_BMGA, BMDA_SP500):
         if name in weights:
             w = weights[name].loc[t]
@@ -127,12 +154,19 @@ def run_dual_regime(cfg: DualRegimeConfig) -> Dict[str, Any]:
 
     # Step 1-2: 자산별 국면 예측
     if cfg.regimes_from:
-        forecasts = load_forecasts(cfg.regimes_from, cfg.assets, cfg.switch_threshold, cfg.n_states)
+        forecasts = load_forecasts(cfg.regimes_from, cfg.assets, cfg)
     else:
         extra = load_extra_features(cfg.extra_features, cfg.input, universe.index)
+        if cfg.macro:
+            macro_path = cfg.macro_file or cfg.input
+            extra = merge_extra(extra, load_macro_features(cfg.macro, macro_path, universe.index,
+                                                           cfg.date_col if macro_path == cfg.input else None))
+        if extra is not None:
+            logger.info("user variables %s -> %s", list(extra.columns),
+                        ", ".join(cfg.macro_assets) if cfg.macro_assets else "all assets")
         forecasts = run_forecasts(cfg, universe, extra)
-        for fc in forecasts.values():
-            save_forecast(fc, out)
+    for fc in forecasts.values():
+        save_forecast(fc, out)
 
     # Step 2: 결합 국면 → BMDA / BMGA
     sets = build_asset_sets(forecasts[cfg.global_asset].regimes,
@@ -164,6 +198,7 @@ def run_dual_regime(cfg: DualRegimeConfig) -> Dict[str, Any]:
     accuracy.index.name = "asset"
     switching = asset_switching_table(universe, sets, cfg)
     lambdas = selected_jump_penalties(forecasts)
+    picked_seeds = selected_seeds_table(forecasts)
     state = current_state(cfg, forecasts, sets, weights)
 
     # 저장
@@ -189,6 +224,7 @@ def run_dual_regime(cfg: DualRegimeConfig) -> Dict[str, Any]:
     _save(accuracy, out, "forecast_accuracy.csv")
     _save(switching, out, "asset_switching.csv")
     _save(lambdas, out, "jump_penalties.csv")
+    _save(picked_seeds, out, "selected_seeds.csv")
     _write_json(state, os.path.join(out, "current_state.json"))
 
     if cfg.plots:
@@ -208,4 +244,4 @@ def run_dual_regime(cfg: DualRegimeConfig) -> Dict[str, Any]:
             "performance_by_regime": by_regime, "active_performance": active, "tc_sensitivity": tc,
             "global_transition": transition, "returns_by_global_regime": by_global,
             "returns_by_asset_regime": by_asset, "forecast_accuracy": accuracy, "asset_switching": switching,
-            "jump_penalties": lambdas, "current_state": state}
+            "jump_penalties": lambdas, "selected_seeds": picked_seeds, "current_state": state}
