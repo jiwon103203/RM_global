@@ -23,12 +23,13 @@ from regime_jm.data_io import (align_to_index, load_market_data, parse_extra_spe
                                resolve_signal_return, rf_to_daily)
 from regime_jm import plotting  # noqa: E402
 from regime_jm.dynamic import DynamicTuner, score_regimes  # noqa: E402
-from regime_jm.features import apply_transform, build_features, expand_feature_names, feature_meta  # noqa: E402
+from regime_jm.features import (apply_transform, build_features, expand_feature_names, extra_columns,  # noqa: E402
+                                feature_meta)
 from regime_jm.hmm_benchmark import forward_filter, run_rolling_hmm, trailing_median  # noqa: E402
 from regime_jm.regime_episodes import (compare_episode_paths, episode_metrics, extract_episodes,  # noqa: E402
                                        length_scenarios, rank_similar_episodes)
 from regime_jm.rolling import (WindowPreprocessor, fit_window, infer_online, refit_schedule,  # noqa: E402
-                                run_rolling_jm)
+                                resolve_max_feats, run_rolling_jm, state_losses)
 from regime_jm.sparse_pin import PinnedSparseJumpModel, solve_lasso_pinned  # noqa: E402
 from regime_jm.weights import group_weights, weight_shares  # noqa: E402
 
@@ -87,8 +88,20 @@ def test_rf_to_daily_units():
     assert rf_to_daily(rf).iloc[0] == pytest.approx(3.65 / 100 / 252)
     assert rf_to_daily(rf / 100, "annual").iloc[0] == pytest.approx(0.0365 / 252)
     assert rf_to_daily(rf, "daily_pct").iloc[0] == pytest.approx(0.0365)
+    assert rf_to_daily(rf, "annual_percent").iloc[0] == rf_to_daily(rf).iloc[0]  # jump-models-application 이름
+    assert rf_to_daily(rf / 100, "annual_decimal").iloc[0] == rf_to_daily(rf / 100, "annual").iloc[0]
     with pytest.raises(ValueError):
         rf_to_daily(rf, "monthly")
+
+
+def test_prepare_inputs_rf_lag(files):
+    """--rf-lag 0: t일 금리를 뺀다 (jump-models-application 의 excess_ret = ret - rf)."""
+    lag1, lag0 = prepare_inputs(files["asset"]), prepare_inputs(files["asset"], rf_lag=0)
+    np.testing.assert_array_equal(lag0["rf_ret"], rf_to_daily(lag0["rf"]))
+    np.testing.assert_array_equal(lag0["ret"], lag0["asset_ret"] - rf_to_daily(lag0["rf"]))
+    np.testing.assert_array_equal(lag1["rf_ret"].iloc[1:], lag0["rf_ret"].shift(1).iloc[1:])
+    with pytest.raises(ValueError):
+        prepare_inputs(files["asset"], rf_lag=2)
 
 
 def test_prepare_inputs_excess_and_relative_returns(files):
@@ -137,14 +150,17 @@ def test_feature_sets_and_removal():
     example = build_features(ret, "example")
     assert example.shape[1] == 9 and {"ret_5", "DD-log_60", "sortino_20"} <= set(example.columns)
     extra = build_features(ret, "extra")
-    assert extra.shape[1] == 27
+    assert extra.shape[1] == 35 and list(extra.columns) == extra_columns()
     assert not any(c.startswith("DD-log") for c in extra.columns)
-    assert {"DD_5", "std_60", "var_20", "mad_5", "rms_60", "vol-log_20", "vol-chg_60"} <= set(extra.columns)
-    reduced = build_features(ret, "extra", remove=["var", "vol-chg_5"])
-    assert reduced.shape[1] == 27 - 3 - 1 and not any(c.startswith("var_") for c in reduced.columns)
-    meta = feature_meta(["DD-log_10", "VIX[logdiff]"])
+    assert {"DD_5", "DD_10", "std_60", "var_20", "mad_5", "rms_60", "vol-log_20", "vol-chg_60", "vol-ratio_5-20",
+            "ret-cumlog"} <= set(extra.columns)
+    reduced = build_features(ret, "extra", remove=["var", "vol-chg_5", "vol-ratio"])
+    assert reduced.shape[1] == 35 - 3 - 1 - 2 and not any(c.startswith(("var_", "vol-ratio")) for c in reduced.columns)
+    meta = feature_meta(["DD-log_10", "VIX[logdiff]", "vol-ratio_5-20", "ret-cumlog"])
     assert meta.loc["DD-log_10", "family"] == "DD-log" and meta.loc["DD-log_10", "horizon"] == 10
     assert meta.loc["VIX[logdiff]", "category"] == "custom"
+    assert meta.loc["vol-ratio_5-20", "family"] == "vol-ratio" and meta.loc["vol-ratio_5-20", "horizon"] == "5-20"
+    assert meta.loc["ret-cumlog", "category"] == "return" and pd.isna(meta.loc["ret-cumlog", "horizon"])
     assert expand_feature_names(extra.columns, ["sortino"]) == ["sortino_5", "sortino_20", "sortino_60"]
 
 
@@ -255,10 +271,31 @@ def test_center_distance_matches_model_loss(model):
               max_feats=3.0 if model == "sjm" else None)
     res = run_rolling_jm(X, ret, center_distance=True, **kw)
     reg = res.regimes
-    dist = reg[["dist_0", "dist_1"]].to_numpy()
+    dist = reg[["dist_bull", "dist_bear"]].to_numpy()
     assert (dist >= 0).all() and np.isfinite(dist).all()
     np.testing.assert_array_equal(reg["regime"], dist.argmin(axis=1))
-    assert "dist_0" not in run_rolling_jm(X, ret, **kw).regimes.columns
+    pct = reg[["dist_bull_pct", "dist_bear_pct"]].to_numpy()
+    assert ((pct >= 0) & (pct <= 100)).all()
+    assert "dist_bull" not in run_rolling_jm(X, ret, **kw).regimes.columns
+
+
+def test_centroid_distance_percentile_uses_training_window():
+    """dist_*_pct = 같은 재추정 학습창 행들의 같은 중심점 거리 중 이 거리 이하인 비율 (jump-models-application 과 같음)."""
+    _, ret, _ = simulate(1100)
+    X = build_features(ret, "example")
+    kw = dict(model="sjm", cont=False, jump_penalty=20.0, train_window=400, min_train=250, n_init=2, max_feats=3.0,
+              pinned=["sortino_20"])
+    res = run_rolling_jm(X, ret, center_distance=True, **kw)
+    d = res.refit_dates[-1]
+    pos = X.index.get_loc(d)
+    X_tr, y_tr = X.iloc[pos - 400:pos], ret.reindex(X.index).iloc[pos - 400:pos]
+    m, prep = fit_window(X_tr, y_tr, **{k: v for k, v in kw.items() if k not in ("train_window", "min_train")})
+    seg = res.regimes[res.regimes["refit_date"] == d]
+    loss = state_losses(m, prep, X.loc[seg.index])
+    train = state_losses(m, prep, X_tr)
+    np.testing.assert_allclose(seg["dist_bear"], np.sqrt(2 * loss[:, 1]))
+    expected = [100.0 * (train[:, 1] <= v).mean() for v in loss[:, 1]]
+    np.testing.assert_allclose(seg["dist_bear_pct"], expected)
 
 
 # ---------------------------------------------------------------------------
@@ -266,12 +303,33 @@ def test_center_distance_matches_model_loss(model):
 # ---------------------------------------------------------------------------
 
 def test_solve_lasso_pinned_keeps_pinned_and_respects_norms():
-    a = np.array([1.0, 0.8, 0.05, 0.0, 0.0])
-    pinned = np.array([False, False, False, False, True])
+    from jumpmodels.sparse_jump import solve_lasso
+
+    a = np.array([1.0, 0.8, 0.3, 0.05, 0.0])
+    none = np.zeros(5, dtype=bool)
+    # 고정 피처가 없으면 jumpmodels 의 lasso 해와 같다
+    np.testing.assert_allclose(solve_lasso_pinned(a, np.sqrt(2.0), none), solve_lasso(a, np.sqrt(2.0)), atol=1e-6)
+    pinned = np.array([False, False, False, True, True])
     w = solve_lasso_pinned(a, np.sqrt(2.0), pinned)
-    assert w[4] > 0 and w[3] == 0
-    assert np.linalg.norm(w) == pytest.approx(1.0)
-    assert w.sum() <= np.sqrt(2.0) + 1e-6
+    assert (w[3:] > 0).all() and np.linalg.norm(w) == pytest.approx(1.0)
+    # 임계값은 고정 피처가 없을 때 그대로: 나머지 피처의 상대 크기가 같다
+    free = solve_lasso(a, np.sqrt(2.0))
+    np.testing.assert_allclose(w[:3] / w[0], free[:3] / free[0], atol=1e-6)
+    # 고정 피처는 자기 점수 (0 이면 최대 점수의 PIN_FLOOR 배) 만큼의 가중치
+    assert w[3] / w[4] == pytest.approx(0.05 / 1e-3)
+
+
+def test_resolve_max_feats_matches_jm_app_rule():
+    assert resolve_max_feats(None, 14) == 7.0
+    assert resolve_max_feats(None, 3) == 2.0
+    assert resolve_max_feats(None, 6, n_pinned=4) == 4.0
+    assert resolve_max_feats(5, 14, n_pinned=1) == 5.0
+    with pytest.warns(UserWarning):
+        assert resolve_max_feats(2, 14, n_pinned=3) == 3.0
+    with pytest.warns(UserWarning):
+        assert resolve_max_feats(20, 14) == 14.0
+    with pytest.raises(ValueError):
+        resolve_max_feats(0.5, 14)
 
 
 def test_pinned_sparse_jump_model_selects_pinned_noise_feature():
@@ -413,6 +471,9 @@ def test_weight_shares_and_groups():
     assert cat.loc["2020-01-02", "return"] == pytest.approx(2 / 3)
     hz = group_weights(fw, "horizon")
     assert hz.loc["2020-07-01", "20d"] == pytest.approx(2 / 3) and hz.loc["2020-07-01", "custom"] == pytest.approx(1 / 3)
+    fw2 = pd.DataFrame({"vol-ratio_5-20": [1.0], "ret-cumlog": [1.0]}, index=pd.to_datetime(["2020-01-02"]))
+    assert set(group_weights(fw2, "horizon").columns) == {"5-20d", "none"}
+    assert group_weights(fw2, "category").loc["2020-01-02", "return"] == pytest.approx(0.5)
 
 
 def test_episodes_similarity_and_scenarios():
@@ -519,6 +580,85 @@ def test_cli_use_features(files, tmp_path):
     # sjm 에서 꼭 남길 피처는 고른 피처 안에 있어야 한다
     assert run_pipeline.main([*base, "--out", str(tmp_path / "pin"), "--model", "sjm", "--use-features", "sortino",
                               "--pin-features", "DD-log_10"]) == 1
+
+
+JM_APP_REMOVE = ["var", "ret-cumlog", "ret-sq", "ret-abs", "ret-simple", "ret-log", "vol-chg", "vol-ratio", "rms_60",
+                 "mad_60", "std_60", "DD", "ret_60"]
+JM_APP_FEATURES = ["ret_5", "sortino_5", "ret_20", "sortino_20", "sortino_60", "std_5", "mad_5", "rms_5", "std_20",
+                   "mad_20", "rms_20", "vol-log_5", "vol-log_20", "vol-log_60"]
+
+
+def test_extra_features_match_reference_formulas():
+    """extra 세트 = jump-models-application features.py 의 계산식 (EPS 클리핑 없음)."""
+    _, ret, _ = simulate(900)
+    X = build_features(ret, "extra", warmup=0)
+    dd10 = np.sqrt(np.minimum(ret, 0.0).pow(2).ewm(halflife=10).mean())
+    vol = {hl: np.log(np.sqrt(ret.pow(2).ewm(halflife=hl).mean())) for hl in (5, 20)}
+    ref = pd.DataFrame({
+        "sortino_20": ret.ewm(halflife=20).mean() / np.sqrt(np.minimum(ret, 0.0).pow(2).ewm(halflife=20).mean()),
+        "DD_10": dd10, "ret-cumlog": np.log1p(ret).cumsum(), "ret-sq": ret ** 2, "mad_20": ret.abs().rolling(20).mean(),
+        "vol-chg_20": vol[20] - vol[20].shift(20), "vol-ratio_5-20": vol[5] - vol[20],
+    }).reindex(X.index)
+    pd.testing.assert_frame_equal(X[ref.columns], ref, check_names=False)
+
+
+def test_jm_app_command_features():
+    """jump-models-application --feature-set extra + --remove-series 13개 → 14개 피처 (이름 · 순서)."""
+    _, ret, _ = simulate(900)
+    X = build_features(ret, "extra", remove=JM_APP_REMOVE)
+    assert list(X.columns) == JM_APP_FEATURES
+
+
+def test_cli_accepts_jm_app_options():
+    """jump-models-application 의 명령 줄을 그대로 받는다 (옵션 이름 별칭)."""
+    argv = ["--input", "data.xlsx", "--outdir", "out_x", "--jump-penalty", "30", "--feature-set", "extra",
+            "--min-window", "1500", "--model", "sjm", "--max-feats", "5", "--cost-bps", "0"]
+    for name in JM_APP_REMOVE:
+        argv += ["--remove-series", name]
+    argv += ["--pin-feature", "sortino_20", "--centroid-distance", "--no-cont", "--window", "2500",
+             "--random-state", "3", "--n-components", "2", "--rf-unit", "annual_percent", "--no-plot"]
+    cfg = run_pipeline.config_from_args(run_pipeline.build_parser().parse_args(argv)).validate()
+    assert (cfg.input, cfg.out_dir, cfg.jump_penalty, cfg.feature_set) == ("data.xlsx", "out_x", 30.0, "extra")
+    assert (cfg.min_train, cfg.train_window, cfg.model, cfg.max_feats, cfg.cost_bps) == (1500, 2500, "sjm", 5.0, 0.0)
+    assert cfg.remove_series == JM_APP_REMOVE and cfg.pin_features == ["sortino_20"]
+    assert cfg.center_distance and not cfg.cont and cfg.seed == 3 and not cfg.plots
+    assert cfg.rf_lag == 1 and cfg.encoder == "none"
+
+
+def test_compare_script_translates_jm_app_arguments():
+    """scripts/compare_jm_app.py: jump-models-application 인자 → 같은 결과를 내는 RM_global 인자."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    from compare_jm_app import rm_arguments
+
+    args = rm_arguments(["--input", "d.xlsx", "--model", "sjm", "--delay", "3", "--delays", "1,5", "--excel",
+                         "--plot-font", "NanumGothic", "--save-features", "--no-cont"])
+    assert args[:4] == ["--input", "d.xlsx", "--model", "sjm"] and "--no-cont" in args
+    assert args[args.index("--delay") + 1] == "4" and args[args.index("--delays") + 1] == "2,6"
+    assert not {"--excel", "--plot-font", "NanumGothic", "--save-features"} & set(args)
+    assert args[-6:] == ["--encoder", "none", "--rf-lag", "0", "--no-plots", "-q"]
+    default = rm_arguments(["--input", "d.xlsx"])
+    assert default[default.index("--delay") + 1] == "2"  # jump-models-application 기본 --delay 1
+    cfg = run_pipeline.config_from_args(run_pipeline.build_parser().parse_args(args))
+    assert cfg.delay == 4 and cfg.delays == (2, 6) and cfg.rf_lag == 0 and not cfg.cont
+
+
+def test_jm_app_command_end_to_end(files, tmp_path):
+    """jump-models-application 명령의 피처 · sjm · 중심점 거리 옵션으로 끝까지 실행된다."""
+    argv = [files["asset"], "--out", str(tmp_path), "--jump-penalty", "30", "--feature-set", "extra",
+            "--min-window", "250", "--train-window", "400", "--model", "sjm", "--max-feats", "5", "--cost-bps", "0",
+            "--pin-feature", "sortino_20", "--centroid-distance", "--no-cont", "--rf-lag", "0", "--n-init", "2",
+            "--delays", "1", "--no-plots", "-q"]
+    for name in JM_APP_REMOVE:
+        argv += ["--remove-series", name]
+    assert run_pipeline.main(argv) == 0
+    assert pd.read_csv(tmp_path / "features.csv", index_col=0).columns.tolist() == JM_APP_FEATURES
+    fw = pd.read_csv(tmp_path / "feat_weights.csv", index_col=0)
+    assert (fw["sortino_20"] > 0).all() and list(fw.columns) == JM_APP_FEATURES
+    reg = pd.read_csv(tmp_path / "regimes.csv", index_col=0)
+    assert {"dist_bull", "dist_bear", "dist_bull_pct", "dist_bear_pct"} <= set(reg.columns)
+    assert set(np.unique(reg[["prob_0", "prob_1"]].to_numpy())) <= {0.0, 1.0}  # --no-cont: 이산형
+    cfg = json.loads((tmp_path / "run_config.json").read_text(encoding="utf-8"))
+    assert cfg["rf_lag"] == 0 and cfg["center_distance"] is True and cfg["max_feats"] == 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -734,16 +874,18 @@ def test_cli_multi_seed(files, tmp_path):
 
 def test_cli_center_distance(files, tmp_path):
     base = [files["asset"], "--discrete", "--train-window", "400", "--min-train", "250", "--n-init", "2",
-            "--delays", "1,2", "--no-plots", "-q", "--center-distance"]
+            "--delays", "1,2", "--no-plots", "-q", "--centroid-distance"]
+    cols = ["dist_bull", "dist_bear", "dist_bull_pct", "dist_bear_pct"]
     assert run_pipeline.main([*base, "--out", str(tmp_path / "one")]) == 0
     reg = pd.read_csv(tmp_path / "one" / "regimes.csv", index_col=0)
-    assert {"dist_0", "dist_1"} <= set(reg.columns) and reg[["dist_0", "dist_1"]].notna().all().all()
-    # 거리는 개별 모델의 값: 시드별 결과에는 있고 앙상블 국면표에는 없다
-    assert run_pipeline.main([*base, "--out", str(tmp_path / "multi"), "--n-seeds", "2"]) == 0
-    assert "dist_0" in pd.read_csv(tmp_path / "multi" / "seed_1" / "regimes.csv", index_col=0).columns
-    assert "dist_0" not in pd.read_csv(tmp_path / "multi" / "ensemble" / "regimes.csv", index_col=0).columns
+    assert set(cols) <= set(reg.columns) and reg[cols].notna().all().all()
+    # 거리는 개별 모델의 값: 시드별 결과에는 있고 앙상블 국면표에는 없다 (--center-distance 는 같은 옵션)
+    multi = [a if a != "--centroid-distance" else "--center-distance" for a in base]
+    assert run_pipeline.main([*multi, "--out", str(tmp_path / "multi"), "--n-seeds", "2"]) == 0
+    assert "dist_bull" in pd.read_csv(tmp_path / "multi" / "seed_1" / "regimes.csv", index_col=0).columns
+    assert "dist_bull" not in pd.read_csv(tmp_path / "multi" / "ensemble" / "regimes.csv", index_col=0).columns
     assert run_pipeline.main([*base, "--out", str(tmp_path / "inf"), "--inference"]) == 0
-    assert "dist_1" in pd.read_csv(tmp_path / "inf" / "inference_regimes.csv", index_col=0).columns
+    assert "dist_bear_pct" in pd.read_csv(tmp_path / "inf" / "inference_regimes.csv", index_col=0).columns
     assert run_pipeline.main([*base, "--n-seeds", "0"]) == 1
 
 

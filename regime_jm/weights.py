@@ -26,7 +26,10 @@ def weight_shares(feat_weights: pd.DataFrame) -> pd.DataFrame:
 def _group_labels(columns: Iterable[str], by: str) -> pd.Series:
     meta = feature_meta(columns)
     if by == "horizon":
-        return meta["horizon"].map(lambda h: "custom" if pd.isna(h) else f"{int(h)}d")
+        # 사용자 변수는 custom, 기간이 없는 내장 피처(ret-simple 등)는 none, 나머지는 "20d" · "5-20d"
+        return pd.Series([("custom" if cat == "custom" else "none") if pd.isna(h)
+                          else f"{h}d" if isinstance(h, str) else f"{int(h)}d"
+                          for h, cat in zip(meta["horizon"], meta["category"])], index=meta.index)
     if by in ("family", "category"):
         return meta[by]
     raise ValueError(f"by must be one of {GROUP_BY}")

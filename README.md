@@ -15,7 +15,7 @@ regime_jm/
   mamba_encoder.py          (--encoder mamba) 피처 시퀀스 → Mamba hidden 벡터
   rolling.py             3) 1·7월 재추정 + 사이 구간 온라인 추론 (Jump Model)
   dynamic.py                (--dynamic) 재추정마다 직전 6개월 검증 구간으로 jump penalty · learning rate 선택
-  sparse_pin.py             Sparse Jump Model (피처 고정 지원)
+  sparse_pin.py             Sparse Jump Model (피처 고정 지원, jump-models-application 과 같은 lasso)
   backtest.py            4) 0/1 전략 백테스트 · 성과 · 거래 지연 로버스트니스
   hmm_benchmark.py       5) Gaussian HMM 벤치마크 (--hmm)
   weights.py             6) sjm 피처 가중 비중
@@ -27,6 +27,7 @@ regime_mamba/
                          End-to-End Regime Mamba (Mamba + 미분 가능한 jump penalty 로 국면을 직접 학습)
   data/, evaluate/       E2E 용 데이터셋 · 롤링 윈도우 · 스무딩 비교
 scripts/e2e_backtest.py  E2E 롤링 백테스트 진입점
+scripts/compare_jm_app.py  jump-models-application 과 결과 비교 (아래 절)
 run_dual_regime.py       Dual-regime 자산배분 진입점 (아래 절, regime_jm 을 자산마다 사용)
 dual_regime/             universe · config · forecast · selection · portfolio · metrics · pipeline · plotting
 scripts/download_dual_regime_data.py   dual-regime 유니버스 무료 데이터 (Yahoo Finance · FRED)
@@ -39,6 +40,8 @@ tests/                   인과성·파이프라인 테스트
 python run_pipeline.py data.csv                                        # 피처 → Jump Model
 python run_pipeline.py data.csv --encoder mamba --device cuda:0        # 피처 → Mamba → Jump Model
 python run_pipeline.py data.csv --encoder mamba --model sjm --feature-set extra --hmm
+python run_pipeline.py --input data.xlsx --outdir out --feature-set extra --model sjm --max-feats 5 \
+    --remove-series var --remove-series DD --pin-feature sortino_20 --centroid-distance --no-cont   # jump-models-application 옵션 이름 그대로
 python run_pipeline.py sector.csv --relative-benchmark kospi.csv --backtest-ret relative
 python run_pipeline.py data.csv --extra-features macro.csv:VIX:log macro.csv:USDKRW:logdiff
 python run_pipeline.py data.csv --macro DXY VIX T10Y2Y CREDIT --macro-file macro.csv   # 카탈로그 매크로 변수 (아래 절)
@@ -73,21 +76,26 @@ python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mo
 
 | 단계 | 옵션 (기본값) |
 |---|---|
-| 데이터 | `--date-col/--close-col/--rf-col` (자동 인식), `--rf-unit annual_pct`, `--rf-const`, `--relative-benchmark`, `--signal-ret auto`, `--start/--end` |
+| 데이터 | `--date-col/--close-col/--rf-col` (자동 인식), `--rf-unit annual_pct`, `--rf-const`, `--rf-lag 1`, `--relative-benchmark`, `--signal-ret auto`, `--start/--end` |
 | 피처 | `--feature-set paper\|example\|extra\|minimalist\|none` (minimalist = ret · DD-log · sortino × half-life 1·5·10·21 의 12개), `--extra-features 파일:열:변환`, `--macro NAME[=열][:변환]`, `--macro-file`, `--list-macro`, `--remove-series`, `--use-features`, `--warmup 252` |
 | 인코더 | `--encoder none\|mamba`, `--device auto\|cuda\|cuda:N`, `--mamba-seq-len 60`, `--mamba-warmup-context`, `--mamba-d-model 8`, `--mamba-d-state 32`, `--mamba-d-conv 4`, `--mamba-expand 2`, `--mamba-layers 4`, `--mamba-dropout 0.1`, `--mamba-epochs 100`, `--mamba-patience 10`, `--mamba-batch-size 1024`, `--mamba-lr 5e-4`, `--mamba-valid-frac 0.2`, `--mamba-horizons 1`, `--mamba-targets return`, `--mamba-loss-weights`, `--separate`, `--separate-weights`, `--separate-features`, `--separate-jump-penalty`, `--separate-loss-weights` |
-| 모델 | `--model jm\|sjm`, `--discrete`, `--n-states 2`, `--jump-penalty 50`, `--max-feats`, `--pin-features`, `--n-init 10`, `--clip-mul 3`, `--center-distance` |
+| 모델 | `--model jm\|sjm`, `--discrete`, `--n-states 2`, `--jump-penalty 50`, `--max-feats`, `--pin-features`, `--n-init 10`, `--clip-mul 3`, `--centroid-distance` |
 | 재추정 | `--train-window 3000`, `--min-train 500`, `--refit-months 1,7`, `--oos-start` |
 | 동적 학습 | `--dynamic`, `--dynamic-jump-penalty`, `--dynamic-lr`, `--dynamic-valid-months 6`, `--dynamic-metric sharpe\|sortino\|calmar\|cagr\|information_ratio` |
 | 백테스트 | `--delay 1`, `--delays 1,2,3,5,10`, `--min-cash 0`, `--max-cash 1`, `--cost-bps 10`, `--backtest-ret absolute\|relative` |
 | 여러 시드 | `--n-seeds 1` (`--seed`부터 연속), `--seeds 0,1,2,3,4`, `--seed-mode ensemble\|individual\|both\|best` (both, 콤마로 여러 개), `--best-k 1`, `--ensemble-bear-vote 0.4`, `--seed-workers 1`, `--seed-devices cuda:0,cuda:1` |
 | HMM | `--hmm`, `--hmm-states 2`, `--hmm-refit 21`, `--hmm-median 5` |
 
-- 피처 세트: `paper` = DD-log_10, sortino_20, sortino_60 / `example` = ret·DD-log·sortino × 5·20·60일 (9개) / `extra` = 9개 계열 × 5·20·60일 (27개).
+- 피처 세트: `paper` = DD-log_10, sortino_20, sortino_60 / `example` = ret·DD-log·sortino × 5·20·60일 (9개) / `extra` = jump-models-application 의 `--feature-set extra` 와 같은 35개 (아래).
+- `extra` (35개, 열 이름 · 순서 · 계산식이 jump-models-application 과 같음): `ret_h` · `sortino_h` (EWM 반감기 5·20·60), `ret-simple` · `ret-log` · `ret-abs` · `ret-sq` · `ret-cumlog` (일간 수익률 · 로그 · 절대값 · 제곱 · 누적 로그), `std_w` · `var_w` · `mad_w` · `rms_w` (롤링 5·20·60일), `vol-log_h` · `vol-chg_h` (log EWMA 변동성과 h일 변화), `vol-ratio_5-20` · `vol-ratio_20-60` (log 변동성 차), `DD_h` (EWM downside deviation, 반감기 5·10·20·60, 로그 없이).
+- `--remove-series`: 계열 이름(`var` = `var_5,var_20,var_60`, `DD` = `DD_5..DD_60`, `vol-ratio`, `ret-cumlog`) 또는 피처 이름(`rms_60`)을 받습니다. 여러 번 줘도(`--remove-series var --remove-series DD`) 한 번에 줘도(`--remove-series var DD`) 됩니다. 예: jump-models-application 명령의 `--remove-series var ret-cumlog ret-sq ret-abs ret-simple ret-log vol-chg vol-ratio rms_60 mad_60 std_60 DD ret_60` 은 `extra` 에서 `ret_5, sortino_5, ret_20, sortino_20, sortino_60, std_5, mad_5, rms_5, std_20, mad_20, rms_20, vol-log_5, vol-log_20, vol-log_60` 14개를 남깁니다 (`--encoder mamba` 에서도 이 14개가 Mamba 입력).
 - 사용자 변수 변환: `none, log, diff_n, pct_n, logdiff_n, zscore_w, ewm_hl, lag_n` (`+`로 연결).
 - `--macro DXY VIX PCR`: 대표 글로벌 매크로 변수를 이름으로 고릅니다 (열 자동 인식 · 기본 변환, 아래 [글로벌 매크로 변수](#글로벌-매크로-변수---macro) 절). `--extra-features`와 함께 쓸 수 있고, 만든 피처는 `--use-features`·`--separate-features`로 고를 수 있습니다.
 - `--use-features sortino DD_20 VIX[log]`: 만든 피처(`--feature-set` · `--extra-features`, `--remove-series` 뒤) 중 이 피처만 모델 입력으로 씁니다(기본: 전부). 정확한 이름(`sortino_20`, `VIX[log]`) 또는 계열 이름(`sortino` = `sortino_5,sortino_20,sortino_60`)을 공백이나 콤마로 주고, 열 순서는 원래 순서를 따릅니다. 없는 이름이면 사용 가능한 피처 목록과 함께 오류가 납니다. 결측 행은 고른 피처로만 판단하므로, 늦게 시작하는 사용자 변수를 고르지 않으면 그 앞 날짜도 씁니다. `--encoder none`(jm/sjm)과 `mamba` 모두에서 동작하며, `sjm`의 `--pin-features`는 고른 피처 안에 있어야 합니다.
 - 상태 0 = bull, 마지막 상태 = bear. 0/1 전략은 bear일 때 현금(`relative`면 벤치마크)을 보유합니다.
+- `--model sjm` (Sparse Jump Model): 재추정마다 BCSS 로 피처 가중치를 정하고 lasso 제약 `‖w‖₁ ≤ √max_feats` 로 정보 없는 피처를 0 으로 만듭니다. jump penalty 는 내부에서 `1/√피처 수` 로 줄어듭니다. 가중치는 `feat_weights.csv`(재추정 × 피처, 0 = 탈락), 유형 · 계열 · 기간별 비중은 `weight_groups*.csv` 에 남습니다.
+  - `--max-feats K`: 유효 피처 수 κ² (기본: 피처 수의 절반, 최소 2). 고정 피처 수보다 작으면 그 수로, 피처 수보다 크면 피처 수로 맞춥니다 (경고).
+  - `--pin-features sortino_20` (= `--pin-feature`, 여러 번 가능): 재추정마다 꼭 남길 피처 / 계열. 고정 피처가 없을 때와 같은 lasso 임계값을 구한 뒤 고정 피처만 임계값에서 빼 자기 BCSS 만큼의 가중치를 줍니다 (BCSS 가 0 이면 최대값의 0.001 배). jump-models-application 의 `--pin-feature` 와 같은 계산이라, 고정한 피처가 원래 탈락할 피처였다면 `‖w‖₁` 이 상한을 조금 넘습니다.
 - `--encoder mamba`: 재추정마다 학습창으로 Mamba를 새로 학습하고(시퀀스 → 다음 날 수익률, MSE, 뒤쪽 `--mamba-valid-frac`로 early stopping), 각 날짜의 마지막 hidden 벡터 `h_0..`를 Jump Model 입력으로 씁니다. mamba-ssm은 CUDA 전용이라 GPU가 없으면 시작 단계에서 에러로 끝납니다. `--pin-features`는 쓸 수 없습니다.
 - `--mamba-horizons 1,5,20`: Mamba 출력을 horizon 수만큼 늘려 다음 날·5거래일·20거래일 뒤까지의 수익률(t+1..t+h 일별 신호 수익률의 합, 학습창의 h일 수익률 표준편차로 나눔)을 동시에 예측하도록 학습합니다(기본: horizon별 MSE의 평균, `--mamba-loss-weights`로 가중합). 타깃이 모두 재추정일 이전인 시퀀스만 쓰고, 학습 타깃이 검증 구간과 겹치지 않게 학습·검증 사이 `max(h)-1`개 시퀀스를 버립니다. Jump Model 입력은 여전히 hidden 벡터이며, `mamba_train_log.csv`에 horizon별 검증 손실 `valid_loss_h<h>`가 추가됩니다. 기본값 `1`은 기존(다음 날만 예측)과 같습니다.
 - `--mamba-targets return,vol,mdd`: 수익률 대신(또는 함께) 예측할 값입니다. 각 타깃 × `--mamba-horizons`가 출력이 됩니다.
@@ -115,7 +123,11 @@ python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mo
   - 비용: 재추정마다 Mamba 학습 `lr 후보 수 + 1`번, Jump Model 적합 `lr 후보 수 × jump penalty 후보 수 + 1`번.
   - 여러 시드면 시드마다, `--separate`면 타깃마다(그 타깃 단독 전략의 검증 성과로) 따로 고릅니다. `--seed-mode best`를 주면 **시드도** 검증 구간 성과로 고릅니다(아래 여러 시드의 `best`). `--separate-jump-penalty`와 함께 쓰면 그 타깃의 jump penalty는 고정하고 lr만 고르며, `--dynamic-jump-penalty`와는 함께 쓸 수 없습니다. `--inference`와 함께 쓰면 최근 반기 직전 6개월로 골라 현재 반기만 추론합니다.
   - `--separate`에서 `--separate-weights` 비중이 2개 이상이면 **섞는 비중도** 재추정마다 고릅니다(`blend_dynamic/`). 각 타깃은 고른 후보의 검증 구간 상태 확률(`target_<타깃>/dynamic_valid_regimes.csv`, 검증 구간 시작 전 데이터로만 학습한 모델의 온라인 추론)을 남기고, 재추정 d마다 비중 후보마다 이 확률을 테스트 구간과 같은 방식(타깃 비중을 시드 수로 나눔, `--ensemble-bear-vote`)으로 섞어 검증 구간에서 백테스트한 뒤 `--dynamic-metric`이 가장 큰 비중(같으면 `--separate-weights` 앞쪽)으로 테스트 구간을 섞습니다. 타깃 단독을 후보에 넣으려면 `0`·`1`도 주세요. 비중만 고를 때(`--dynamic-jump-penalty`·`--dynamic-lr` 없음)는 타깃마다 후보 하나로 검증 구간 국면만 만듭니다(재추정마다 Mamba 학습 1번 추가). 고정 비중 결과(`blend_<이름>/`)도 그대로 저장되어 `separate_performance.csv`에서 `dynamic` 행과 비교할 수 있고(`dynamic` 행의 `w_<타깃>`은 시기마다 달라 비움), `separate_current_state.csv`·`blend_dynamic/current_state.json`의 비중은 마지막 재추정에서 고른 값입니다.
-- `--center-distance`: `regimes.csv`(`--inference`면 `inference_regimes.csv`)에 날짜별 상태 중심점과의 유클리드 거리 `dist_0..`를 추가합니다. 거리는 모델이 손실을 재는 공간(학습창 기준 클리핑·표준화, `sjm`이면 피처 가중치를 곱한 공간, `--encoder mamba`면 hidden 벡터)에서 그 반기를 맡은 재추정 모델의 중심점으로 계산합니다. Jump Model의 손실은 `0.5 × dist²`이며, jump penalty 때문에 국면이 항상 가장 가까운 중심점과 일치하지는 않습니다. 개별 모델의 값이라 여러 시드 실행에서는 `seed_<s>/`에만 들어가고 앙상블 표에는 없습니다.
+- `--centroid-distance` (= `--center-distance`): `regimes.csv`(`--inference`면 `inference_regimes.csv`)에 jump-models-application 의 `--centroid-distance` 와 같은 열을 추가합니다.
+  - `dist_bull` · `dist_bear` (상태가 3개 이상이면 `dist_state<k>` 도): 날짜별 상태 중심점까지의 유클리드 거리. 모델이 손실을 재는 공간(학습창 기준 클리핑·표준화, `sjm`이면 피처 가중치를 곱한 공간, `--encoder mamba`면 hidden 벡터)에서 그 반기를 맡은 재추정 모델의 중심점으로 계산합니다. Jump Model의 손실은 `0.5 × dist²`이며, jump penalty 때문에 국면이 항상 가장 가까운 중심점과 일치하지는 않습니다.
+  - `dist_bull_pct` · `dist_bear_pct` (0~100): 그 거리가 같은 재추정 학습창 날들의 같은 중심점 거리 중 몇 백분위인지 (이 거리 이하인 날의 비율). 재추정마다 중심점 · 표준화가 달라 원래 거리는 서로 비교하기 어렵지만 백분위는 비교할 수 있습니다 (예: `dist_bear_pct = 5` → 학습창에서 bear 중심에 이만큼 가까웠던 날은 5%).
+  - 개별 모델의 값이라 여러 시드 실행에서는 `seed_<s>/`에만 들어가고 앙상블 표에는 없습니다.
+- `--rf-lag 1` (기본): t일 초과수익률 · 현금 수익률에 t-1일 무위험금리를 씁니다. `0` 이면 t일 금리 (jump-models-application 의 `excess_ret = ret - rf` 와 같음).
 - 여러 시드 (`--n-seeds`/`--seeds`가 2개 이상): 시드는 Jump Model 초기값(`--n-init`)과 Mamba 가중치 초기화·배치 순서를 바꿉니다.
   - `individual`: 시드마다 전체 파이프라인을 `seed_<s>/`에 저장하고, 전략 성과의 평균·표준편차·최소·최대를 `seed_performance.csv`로 정리합니다.
   - `ensemble`: 날짜마다 시드별 상태 확률을 평균해 argmax를 국면으로 삼고(이산형이면 다수결) 한 번 백테스트해 `ensemble/`에 저장합니다. HMM·에피소드 분석은 하지 않습니다.
@@ -135,7 +147,7 @@ python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mo
 
 | 파일 | 내용 |
 |---|---|
-| `regimes.csv` | 날짜별 국면·상태 확률·재추정일 (`--center-distance`면 중심점 거리 `dist_k`) |
+| `regimes.csv` | 날짜별 국면·상태 확률·재추정일 (`--centroid-distance`면 중심점 거리 `dist_bull` · `dist_bear` 와 학습창 백분위 `dist_bull_pct` · `dist_bear_pct`) |
 | `refit_params.csv` | 재추정 × 상태별 중심점, 연율 수익률·변동성, stay_prob |
 | `strategy.csv`, `performance.csv`, `delay_robustness.csv` | 전략 일별 내역, 성과, 지연별 성과 |
 | `feat_weights.csv`, `weight_groups*.csv` | (sjm) 피처 가중치와 그룹별 비중 |
@@ -151,6 +163,31 @@ python run_pipeline.py data.csv --encoder mamba --n-seeds 20 --dynamic --seed-mo
 | `best/` | (여러 시드 · best) `regimes.csv`(재추정마다 고른 시드의 확률, `selected_seed`, `valid_score` 또는 `valid_loss`, `regime_seed<s>`), `seed_selection.csv`(재추정별 고른 시드 · 점수 · 시드별 점수, `--dynamic`이면 고른 `jump_penalty`·`mamba_lr`·검증 구간), `dynamic_valid_regimes.csv`(`--dynamic`, 고른 시드의 검증 구간 국면), `strategy.csv`, `performance.csv`, `delay_robustness.csv`, `current_state.json`(`selected_seed`). `--best-k K`(2 이상)면 `regimes.csv`는 고른 K개 시드의 평균 확률 · `agreement` · `bear_vote` · `selected_seeds` · `regime_rank<r>`, `seed_selection.csv`는 재추정일 × 순위(`rank`)별 행, `current_state.json`은 `selected_seeds` 목록 |
 
 `--inference`는 최근 반기 시작점 직전 학습창으로 한 번만 학습하고 현재 반기만 추론합니다 (`inference_*.csv`).
+
+## jump-models-application 과 같은 결과 (`--encoder none`)
+
+`run_pipeline.py` 는 jump-models-application 의 옵션 이름도 받습니다: `--outdir`, `--min-window` (= `--min-train`), `--window` (= `--train-window`), `--pin-feature`, `--centroid-distance`, `--no-cont` (= `--discrete`), `--random-state` (= `--seed`), `--n-components`, `--start-date/--end-date`, `--refit-start` (= `--oos-start`), `--no-plot`, `--rf-unit annual_percent/annual_decimal`. 그래서 jump-models-application 명령을 그대로 넘기고 아래 두 저장소의 규칙 차이만 맞추면 Mamba 없는 Jump Model 결과가 같습니다.
+
+| 규칙 | jump-models-application | RM_global | 같게 하려면 |
+|---|---|---|---|
+| 초과수익률 · 현금 수익률의 금리 | t일 금리 | t-1일 금리 | `--rf-lag 0` |
+| 거래 지연 `--delay d` | t일 신호를 t+d+1 일 수익률부터 | t+d 일 수익률부터 | `--delay d+1` (기본 1 → 2) |
+| 성과표 | Sharpe = 연율 초과수익 평균 / 총수익률 변동성 | Sharpe = 초과수익 평균 / 초과수익 표준편차 | 일별 전략 수익률(`strategy.csv`)로 비교 |
+
+```bash
+# jump-models-application 명령
+python jump-models-application/run_pipeline.py --input data.xlsx --outdir out_jm --jump-penalty 30 --feature-set extra \
+    --min-window 1500 --model sjm --max-feats 5 --cost-bps 0 --remove-series var --remove-series ret-cumlog ... \
+    --pin-feature sortino_20 --centroid-distance --no-cont
+# RM_global: 같은 인자 + --encoder none --rf-lag 0 --delay 2
+python run_pipeline.py --input data.xlsx --outdir out_rm --jump-penalty 30 --feature-set extra \
+    --min-window 1500 --model sjm --max-feats 5 --cost-bps 0 --remove-series var --remove-series ret-cumlog ... \
+    --pin-feature sortino_20 --centroid-distance --no-cont --encoder none --rf-lag 0 --delay 2
+# 두 저장소를 같은 인자로 실행하고 결과를 비교 (-- 뒤는 jump-models-application 인자 그대로)
+python scripts/compare_jm_app.py --jm-app ../jump-models-application --out cmp -- --input data.xlsx --jump-penalty 30 ...
+```
+
+`scripts/compare_jm_app.py` 는 피처(`features.csv`), 국면 · 상태 확률 · 재추정일, 중심점 거리와 백분위, sjm 피처 가중치, 재추정별 상태 비중 · 연율 수익률 · 변동성, 위험자산 비중 · 일별 전략 수익률을 비교합니다 (실수는 `--atol 1e-9`: 프로세스마다 부동소수점 끝자리 ~1e-14 가 달라질 수 있음). 같은 프로세스에서 두 구현을 돌리면 비트 단위로 같습니다. `--rf-lag 1`(기본)로 돌리면 피처가 표준편차의 0.1% 이내로만 달라 국면은 대개 같지만 값이 정확히 같지는 않습니다.
 
 ## 글로벌 매크로 변수 (`--macro`)
 

@@ -6,11 +6,15 @@
     paper       논문 Table 2: DD-log_10, sortino_20, sortino_60
     example     ret_hl(EWM 평균), DD-log_hl(EWM downside deviation 의 로그), sortino_hl          (9개)
     minimalist  Luo & Mulvey (2026) dual-regime 의 minimalist 세트: ret · DD-log · sortino × hl 1·5·10·21 (12개)
-    extra    ret_hl, sortino_hl, DD_hl, std_w, var_w, mad_w, rms_w, vol-log_hl, vol-chg_hl   (27개)
-    none     내장 피처 없음 (--extra-features 만 사용)
+    extra       jump-models-application 의 ``--feature-set extra`` 와 같은 35개 (열 이름 · 순서 · 계산식 동일)
+                ret_hl, sortino_hl (hl 5·20·60) · ret-simple, ret-log, ret-abs, ret-sq, ret-cumlog ·
+                std_w, var_w, mad_w, rms_w (w 5·20·60) · vol-log_hl, vol-chg_hl · vol-ratio_5-20, vol-ratio_20-60 ·
+                DD_hl (hl 5·10·20·60)
+    none        내장 피처 없음 (--extra-features 만 사용)
 
-피처 이름은 ``계열_기간`` (예: ``sortino_20``) 형식이고, 사용자 변수는 ``열[변환]`` 형식이다.
-``--remove-series`` 는 계열 이름(예: ``var``, ``DD-log``) 또는 피처 이름을 받는다.
+피처 이름은 ``계열_기간`` (예: ``sortino_20``, ``vol-ratio_5-20``) 또는 기간 없는 ``계열`` (예: ``ret-cumlog``) 형식이고,
+사용자 변수는 ``열[변환]`` 형식이다. ``--remove-series`` 는 계열 이름(예: ``var``, ``DD``, ``vol-ratio``) 또는 피처
+이름(예: ``rms_60``)을 받는다.
 """
 
 from __future__ import annotations
@@ -32,6 +36,9 @@ FEATURE_SETS = ("paper", "example", "extra", "minimalist", "none")
 # 계열 → 변수 유형 (weights.py 에서 가중 비중을 묶을 때 사용)
 FAMILY_CATEGORY = {
     "ret": "return",
+    "ret-simple": "return",
+    "ret-log": "return",
+    "ret-cumlog": "return",
     "sortino": "risk-adjusted",
     "DD": "downside",
     "DD-log": "downside",
@@ -39,10 +46,22 @@ FAMILY_CATEGORY = {
     "var": "volatility",
     "mad": "volatility",
     "rms": "volatility",
+    "ret-abs": "volatility",
+    "ret-sq": "volatility",
     "vol-log": "volatility",
     "vol-chg": "volatility-change",
+    "vol-ratio": "volatility-change",
 }
-_BUILTIN_RE = re.compile(r"^(?P<family>[A-Za-z][A-Za-z\-]*)_(?P<horizon>\d+)$")
+# 기간이 없는 내장 피처 (extra 세트의 일간 수익률 변환): 계열 이름 = 피처 이름
+NO_HORIZON_FAMILIES = ("ret-simple", "ret-log", "ret-abs", "ret-sq", "ret-cumlog")
+# 기간은 창 길이 하나(``std_20``) 또는 두 창의 짝(``vol-ratio_5-20``)
+_BUILTIN_RE = re.compile(r"^(?P<family>[A-Za-z][A-Za-z\-]*)_(?P<horizon>\d+(?:-\d+)?)$")
+
+# extra 세트 (jump-models-application features.py 와 같은 상수)
+EXTRA_HALFLIFES = (5, 20, 60)                 # EWM 반감기: ret · sortino · vol-log · vol-chg
+EXTRA_WINDOWS = (5, 20, 60)                   # 롤링 창: std · var · mad · rms
+EXTRA_VOL_RATIO_PAIRS = ((5, 20), (20, 60))   # vol-ratio_s-l = vol-log_s - vol-log_l
+EXTRA_DD_HALFLIFES = (5, 10, 20, 60)          # DD (로그 없이)
 
 
 # ---------------------------------------------------------------------------
@@ -92,29 +111,76 @@ def example_features(ret: pd.Series, halflifes: Sequence[int] = HALFLIFES) -> pd
     return pd.DataFrame(feats, index=ret.index)
 
 
-def extra_features(ret: pd.Series, halflifes: Sequence[int] = HALFLIFES) -> pd.DataFrame:
-    """example 의 ret·sortino + DD(로그 없이) + 롤링 분산/절대값 계열 + EWMA 변동성 계열."""
+def _ewm_dd_raw(ret: pd.Series, hl: float) -> pd.Series:
+    """jump-models-application 의 ``compute_ewm_DD``: sqrt(EWM[min(r, 0)^2]) (EPS 클리핑 없음)."""
+    return np.sqrt(np.minimum(ret, 0.0).pow(2).ewm(halflife=hl).mean())
+
+
+def _ewm_vol_raw(ret: pd.Series, hl: float) -> pd.Series:
+    """jump-models-application 의 ``compute_ewm_vol``: sqrt(EWM[r^2]) (EPS 클리핑 없음)."""
+    return np.sqrt(ret.pow(2).ewm(halflife=hl).mean())
+
+
+def extra_columns() -> list:
+    """extra 세트의 열 이름 (피처 행렬의 열 순서)."""
+    cols = []
+    for hl in EXTRA_HALFLIFES:
+        cols += [f"ret_{hl}", f"sortino_{hl}"]
+    cols += list(NO_HORIZON_FAMILIES)
+    for w in EXTRA_WINDOWS:
+        cols += [f"{stat}_{w}" for stat in ("std", "var", "mad", "rms")]
+    for hl in EXTRA_HALFLIFES:
+        cols += [f"vol-log_{hl}", f"vol-chg_{hl}"]
+    cols += [f"vol-ratio_{s}-{l}" for s, l in EXTRA_VOL_RATIO_PAIRS]
+    cols += [f"DD_{hl}" for hl in EXTRA_DD_HALFLIFES]
+    return cols
+
+
+def extra_features(ret: pd.Series) -> pd.DataFrame:
+    """jump-models-application 의 ``--feature-set extra`` (35개) 를 같은 열 이름 · 순서 · 계산식으로 만든다.
+
+    ret_hl / sortino_hl       EWM 평균 수익률 / EWM 평균 ÷ EWM downside deviation        (hl 5·20·60)
+    ret-simple, ret-log       r, log(1 + r)
+    ret-abs, ret-sq           |r|, r^2
+    ret-cumlog                누적 로그수익률 (비정상 시계열, sjm 이 대개 버림)
+    std_w, var_w, mad_w, rms_w 롤링 표준편차 · 분산 · 평균 절대수익률 · RMS                (w 5·20·60)
+    vol-log_hl                log EWMA 변동성 sqrt(EWM[r^2])                               (hl 5·20·60)
+    vol-chg_hl                vol-log_hl 의 hl 일 변화
+    vol-ratio_s-l             vol-log_s - vol-log_l  ((5, 20), (20, 60))
+    DD_hl                     EWM downside deviation (로그 없이)                           (hl 5·10·20·60)
+
+    DD · 변동성은 다른 세트와 달리 EPS 로 자르지 않는다 (jump-models-application 과 같은 값; 0 으로 나눈 inf 는
+    build_features 가 결측으로 바꿔 warmup 과 함께 버린다). 모두 t일까지의 수익률만 쓰는 인과적 통계다.
+    """
     feats = {}
-    for hl in halflifes:
-        feats[f"ret_{hl}"] = ewm_mean(ret, hl)
-    for hl in halflifes:
-        feats[f"sortino_{hl}"] = ewm_sortino(ret, hl)
-    for hl in halflifes:
-        feats[f"DD_{hl}"] = ewm_downside_dev(ret, hl)
-    for w in halflifes:
-        feats[f"std_{w}"] = ret.rolling(w).std()
-    for w in halflifes:
-        feats[f"var_{w}"] = ret.rolling(w).var()
-    for w in halflifes:
+    for hl in EXTRA_HALFLIFES:
+        mean = ret.ewm(halflife=hl).mean()
+        feats[f"ret_{hl}"] = mean
+        feats[f"sortino_{hl}"] = mean.div(_ewm_dd_raw(ret, hl))
+    log_ret = np.log1p(ret.where(ret > -1.0))  # -100% 이하 수익률은 로그를 취할 수 없어 결측
+    feats.update({
+        "ret-simple": ret,
+        "ret-log": log_ret,
+        "ret-abs": ret.abs(),
+        "ret-sq": ret.pow(2),
+        "ret-cumlog": log_ret.cumsum(),
+    })
+    for w in EXTRA_WINDOWS:
+        rolling = ret.rolling(w)
+        feats[f"std_{w}"] = rolling.std()
+        feats[f"var_{w}"] = rolling.var()
         feats[f"mad_{w}"] = ret.abs().rolling(w).mean()
-    for w in halflifes:
-        feats[f"rms_{w}"] = np.sqrt((ret ** 2).rolling(w).mean())
-    vol_log = {hl: np.log(ewm_vol(ret, hl)) for hl in halflifes}
-    for hl in halflifes:
-        feats[f"vol-log_{hl}"] = vol_log[hl]
-    for hl in halflifes:
-        feats[f"vol-chg_{hl}"] = vol_log[hl] - vol_log[hl].shift(hl)
-    return pd.DataFrame(feats, index=ret.index)
+        feats[f"rms_{w}"] = np.sqrt(ret.pow(2).rolling(w).mean())
+    for hl in EXTRA_HALFLIFES:
+        log_vol = np.log(_ewm_vol_raw(ret, hl))
+        feats[f"vol-log_{hl}"] = log_vol
+        feats[f"vol-chg_{hl}"] = log_vol.diff(int(hl))
+    for short, long in EXTRA_VOL_RATIO_PAIRS:
+        feats[f"vol-ratio_{short}-{long}"] = feats[f"vol-log_{short}"] - feats[f"vol-log_{long}"]
+    for hl in EXTRA_DD_HALFLIFES:
+        feats[f"DD_{hl}"] = _ewm_dd_raw(ret, hl)
+    out = pd.DataFrame(feats, index=ret.index)
+    return out[extra_columns()]
 
 
 def minimalist_features(ret: pd.Series, halflifes: Sequence[int] = MINIMALIST_HALFLIFES) -> pd.DataFrame:
@@ -182,21 +248,35 @@ def apply_transform(s: pd.Series, transform: str = "none") -> pd.Series:
 # 피처 메타 / 계열 제거
 # ---------------------------------------------------------------------------
 
-def feature_family(name: str) -> str:
+def _builtin(name: str):
+    """내장 피처면 (계열, 기간 문자열 또는 None), 아니면 None."""
+    if name in NO_HORIZON_FAMILIES:
+        return name, None
     m = _BUILTIN_RE.match(name)
     if m and m.group("family") in FAMILY_CATEGORY:
-        return m.group("family")
+        return m.group("family"), m.group("horizon")
+    return None
+
+
+def feature_family(name: str) -> str:
+    builtin = _builtin(name)
+    if builtin is not None:
+        return builtin[0]
     return name.split("[", 1)[0]
 
 
 def feature_meta(names: Iterable[str]) -> pd.DataFrame:
-    """피처별 계열(family), 기간(horizon), 변수 유형(category). 사용자 변수는 category='custom'."""
+    """피처별 계열(family), 기간(horizon), 변수 유형(category). 사용자 변수는 category='custom'.
+
+    horizon 은 창 길이(정수), 두 창의 짝이면 ``"5-20"`` 같은 문자열, 기간이 없으면 NaN 이다.
+    """
     rows = []
     for name in names:
-        m = _BUILTIN_RE.match(name)
-        if m and m.group("family") in FAMILY_CATEGORY:
-            fam = m.group("family")
-            rows.append((name, fam, int(m.group("horizon")), FAMILY_CATEGORY[fam]))
+        builtin = _builtin(name)
+        if builtin is not None:
+            fam, hz = builtin
+            horizon = np.nan if hz is None else (int(hz) if hz.isdigit() else hz)
+            rows.append((name, fam, horizon, FAMILY_CATEGORY[fam]))
         else:
             rows.append((name, feature_family(name), np.nan, "custom"))
     return pd.DataFrame(rows, columns=["feature", "family", "horizon", "category"]).set_index("feature")

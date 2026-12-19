@@ -16,6 +16,7 @@ learning rate) 를 먼저 고른 뒤 같은 절차로 학습한다.
 from __future__ import annotations
 
 import logging
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
@@ -23,6 +24,7 @@ import numpy as np
 import pandas as pd
 from jumpmodels.jump import JumpModel
 from jumpmodels.preprocess import DataClipperStd, StandardScalerPD
+from scipy.spatial.distance import cdist
 
 from .sparse_pin import PinnedSparseJumpModel
 
@@ -85,9 +87,24 @@ def refit_schedule(index: pd.DatetimeIndex, months: Sequence[int] = (1, 7), min_
     return out
 
 
-def default_max_feats(n_features: int) -> float:
-    """sjm 의 유효 피처 수 기본값: 전체의 1/3 (최소 2, 최대 전체)."""
-    return float(min(n_features, max(2.0, n_features / 3.0)))
+def resolve_max_feats(max_feats: Optional[float], n_features: int, n_pinned: int = 0) -> float:
+    """sjm 의 유효 피처 수 (kappa^2). jump-models-application 의 ``resolve_max_feats`` 와 같은 규칙.
+
+    주지 않으면 피처 수의 절반 (최소 2, 고정 피처 수 이상). 고정 피처 수보다 작으면 그 수로 늘리고 (고정 피처는 어차피
+    모두 남는다), 피처 수보다 크면 피처 수로 줄인다 (모든 피처가 같은 가중 = 원래 JM).
+    """
+    if max_feats is None:
+        return max(2.0, n_features / 2.0, float(n_pinned))
+    max_feats = float(max_feats)
+    if max_feats < 1.0:
+        raise ValueError(f"max_feats 는 1 이상이어야 합니다 (got {max_feats})")
+    if max_feats < n_pinned:
+        warnings.warn(f"max_feats({max_feats:g})가 고정 피처 수({n_pinned})보다 작아 {n_pinned}로 늘립니다")
+        max_feats = float(n_pinned)
+    if max_feats > n_features:
+        warnings.warn(f"max_feats({max_feats:g})가 피처 수({n_features})보다 커서 {n_features}로 줄입니다")
+        return float(n_features)
+    return max_feats
 
 
 def init_model(model: str = "jm", *, n_states: int = 2, jump_penalty: float = 50.0, cont: bool = True,
@@ -101,10 +118,9 @@ def init_model(model: str = "jm", *, n_states: int = 2, jump_penalty: float = 50
         return JumpModel(n_components=n_states, jump_penalty=jump_penalty, cont=cont, grid_size=grid_size,
                          n_init=n_init, random_state=random_state)
     if model == "sjm":
-        if max_feats is None:
-            if n_features is None:
-                raise ValueError("sjm 기본 max_feats 계산에 n_features 가 필요합니다")
-            max_feats = default_max_feats(n_features)
+        if n_features is None:
+            raise ValueError("sjm 의 max_feats 계산에 n_features 가 필요합니다")
+        max_feats = resolve_max_feats(max_feats, n_features, len(list(pinned)) if pinned else 0)
         return PinnedSparseJumpModel(n_components=n_states, max_feats=max_feats, jump_penalty=jump_penalty,
                                      cont=cont, grid_size=grid_size, n_init_jm=n_init, random_state=random_state,
                                      pinned=list(pinned) if pinned else None)
@@ -179,19 +195,37 @@ def infer_online(model, prep: WindowPreprocessor, X_train: pd.DataFrame, X_seg: 
     return proba.iloc[len(X_train):]
 
 
-def center_distances(model, prep: WindowPreprocessor, X: pd.DataFrame) -> pd.DataFrame:
-    """각 행과 상태별 중심점의 유클리드 거리 ``dist_0..`` (모델이 손실을 재는 공간과 같다).
+def state_losses(model, prep: WindowPreprocessor, X: pd.DataFrame) -> np.ndarray:
+    """각 행의 상태별 Jump Model 손실 ``0.5 * ||x ⊙ w - μ_k||^2`` (jump-models-application ``state_losses``).
 
-    학습창 기준 클리핑·표준화를 적용한 공간이며, sjm 이면 피처와 중심점 모두 feat_weights 가 곱해진 공간이다.
-    jumpmodels 의 손실은 0.5 * dist**2 이다. t 행의 거리는 t 행 피처와 재추정 모델만 쓰므로 인과적이다.
+    학습창 기준 클리핑·표준화를 적용한 공간이며, sjm 이면 피처에 feat_weights 를 곱한 공간 (중심점도 가중 공간).
+    t 행의 손실은 t 행 피처와 재추정 모델만 쓰므로 인과적이다.
     """
-    Z = prep.transform(X).to_numpy(dtype=float)
-    fw = getattr(model, "feat_weights", None)
-    if fw is not None:
-        Z = Z * np.asarray(fw, dtype=float)
-    centers = np.asarray(model.centers_, dtype=float)  # sjm 은 이미 가중치가 곱해진 중심점
-    dist = np.sqrt(((Z[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2))
-    return pd.DataFrame(dist, index=X.index, columns=[f"dist_{k}" for k in range(centers.shape[0])])
+    jm = _inner_jm(model)
+    Z = jm.check_X_predict_func(prep.transform(X))  # sjm 이면 feat_weights 를 곱한다
+    return 0.5 * cdist(Z, np.asarray(jm.centers_, dtype=float), "sqeuclidean")
+
+
+def centroid_distances(model, prep: WindowPreprocessor, X_train: pd.DataFrame, X: pd.DataFrame,
+                       n_states: int) -> pd.DataFrame:
+    """X 각 행과 상태별 중심점의 유클리드 거리 ``dist_<상태>`` 와 그 학습창 백분위 ``dist_<상태>_pct``.
+
+    jump-models-application ``--centroid-distance`` 와 같은 값이다.
+      dist_bull, dist_bear   sqrt(2 · 손실) (``state_losses``): 모델이 군집하는 표준화(sjm 이면 가중) 공간의 거리
+      dist_bull_pct, ..      같은 재추정의 학습창 행들의 같은 중심점 거리 중 이 거리 이하인 비율 (0~100).
+                             재추정마다 중심점 · 표준화가 달라 원래 거리는 비교하기 어렵지만 백분위는 비교할 수 있다
+                             (예: dist_bear_pct = 5 → 학습창에서 이만큼 bear 중심에 가까웠던 날이 5%).
+    상태 이름은 ``state_label`` (0 = bull, 마지막 = bear, 사이 = state<k>).
+    """
+    losses = state_losses(model, prep, X)
+    train = np.sort(state_losses(model, prep, X_train), axis=0)
+    out = pd.DataFrame(index=X.index)
+    names = [state_label(k, n_states) for k in range(n_states)]
+    for k, name in enumerate(names):
+        out[f"dist_{name}"] = np.sqrt(2.0 * np.clip(losses[:, k], 0.0, None))
+    for k, name in enumerate(names):
+        out[f"dist_{name}_pct"] = 100.0 * np.searchsorted(train[:, k], losses[:, k], side="right") / len(train)
+    return out
 
 
 def window_params(model, prep: WindowPreprocessor, X_train: pd.DataFrame, n_states: int) -> pd.DataFrame:
@@ -239,7 +273,8 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
         end: 이 날짜까지의 피처만 사용
         encoder: ``encoder(X, y, lo, pos, seg_end)`` → X.iloc[lo:seg_end] 행의 새 피처.
             pos 이전 행으로만 학습해야 한다 (인과성)
-        center_distance: True 면 regimes 에 상태별 중심점과의 거리 ``dist_0..`` 를 붙인다 (``center_distances``)
+        center_distance: True 면 regimes 에 상태별 중심점과의 거리 ``dist_bull`` · ``dist_bear`` 와 그 학습창
+            백분위 ``dist_bull_pct`` · ``dist_bear_pct`` 를 붙인다 (``centroid_distances``)
         tuner: ``tuner(X, y, pos, fit)`` → 재추정 pos 에 쓸 {"jump_penalty": .., ..} (``dynamic.DynamicTuner``).
             pos 이전 행으로만 골라야 한다. ``fit(X_fit, y_fit, X_new, jump_penalty)`` 는 X_fit 으로 적합한 모델
             (같은 model · 전처리 설정) 의 X_new 온라인 상태 확률이다. 인코더 설정(learning rate)은 tuner 가 직접 바꾸고,
@@ -298,7 +333,7 @@ def run_rolling_jm(features: pd.DataFrame, signal_ret: pd.Series, *, model: str 
             seg[f"prob_{k}"] = proba[k].to_numpy()
         seg["refit_date"] = d
         if center_distance:
-            seg = seg.join(center_distances(m, prep, X_seg))
+            seg = seg.join(centroid_distances(m, prep, X_tr, X_seg, n_states))
         if reference_labels:
             ref, _ = fit_window(pd.concat([X_tr, X_seg]), y.iloc[lo:seg_end], clip_mul=clip_mul,
                                 **{**model_kwargs, "jump_penalty": chosen.get("jump_penalty", jump_penalty)})

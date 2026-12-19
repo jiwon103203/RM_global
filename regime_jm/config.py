@@ -20,6 +20,7 @@ class PipelineConfig:
     rf_col: Optional[str] = None
     rf_unit: str = "annual_pct"            # annual_pct | annual | daily_pct | daily
     rf_const: Optional[float] = None       # 파일 대신 쓸 상수 무위험금리 (rf_unit 단위)
+    rf_lag: int = 1                        # t일 초과수익률에서 뺄 금리: 1 = t-1일 금리, 0 = t일 금리 (jump-models-application)
     relative_benchmark: Optional[str] = None
     bench_date_col: Optional[str] = None
     bench_close_col: Optional[str] = None
@@ -42,12 +43,12 @@ class PipelineConfig:
     cont: bool = True                      # True: 연속형 (CJM / 연속형 SJM)
     n_states: int = 2
     jump_penalty: float = 50.0
-    max_feats: Optional[float] = None      # sjm 유효 피처 수 (기본: 피처 수의 1/3, 최소 2)
+    max_feats: Optional[float] = None      # sjm 유효 피처 수 (기본: 피처 수의 절반, 최소 2 · 고정 피처 수)
     pin_features: List[str] = field(default_factory=list)     # sjm 에서 꼭 남길 피처/계열
     grid_size: float = 0.05
     n_init: int = 10
     clip_mul: float = 3.0
-    center_distance: bool = False          # regimes 에 상태별 중심점과의 거리 dist_0.. 출력
+    center_distance: bool = False          # regimes 에 중심점 거리 dist_bull · dist_bear 와 학습창 백분위 *_pct 출력
     seed: int = 0
     # 여러 시드: seeds 를 주면 그 목록, 아니면 seed, seed+1, ... (n_seeds 개)
     seeds: Tuple[int, ...] = ()
@@ -198,6 +199,8 @@ class PipelineConfig:
     def validate(self) -> "PipelineConfig":
         if not self.input:
             raise ValueError("입력 파일(input)이 필요합니다")
+        if self.rf_lag not in (0, 1):
+            raise ValueError("--rf-lag 는 0 또는 1 이어야 합니다")
         if self.backtest_ret not in ("absolute", "relative"):
             raise ValueError("backtest_ret must be absolute or relative")
         if self.macro:
