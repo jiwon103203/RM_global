@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("input", nargs="?", help="유니버스 파일 (date, 10개 위험자산 지수 수준, RiskFree; csv/xlsx)")
     p.add_argument("--input", dest="input_opt", help="유니버스 파일 (위치 인자 대신)")
-    p.add_argument("--out", "--out-dir", dest="out_dir", default=d.out_dir, help="출력 폴더")
+    p.add_argument("--out", "--out-dir", "--outdir", dest="out_dir", default=d.out_dir, help="출력 폴더")
 
     g = p.add_argument_group("데이터")
     g.add_argument("--date-col", help="날짜 열 (기본: 자동 인식)")
@@ -92,6 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="minimalist = 논문 12개 (ret · DD-log · sortino × half-life 1,5,10,21)")
     g.add_argument("--feature-return", choices=("excess", "total"), default=d.feature_return,
                    help="피처 · 학습 수익률: excess (rf 차감) | total")
+    g.add_argument("--remove-series", nargs="+", action="extend", default=[], metavar="NAME",
+                   help="제거할 피처 계열(예: var DD) 또는 피처 이름(예: ret_60). 여러 번 · 여러 개 가능")
+    g.add_argument("--use-features", nargs="+", action="extend", default=[], metavar="NAME",
+                   help="이 피처 / 계열만 입력으로 씀 (--remove-series 뒤, 기본: 전부)")
     g.add_argument("--warmup", type=int, default=d.warmup, help="피처 앞에서 버릴 행 수")
     g.add_argument("--extra-features", nargs="+", action="extend", default=[], metavar="FILE:COL:TRANSFORM",
                    help="(선택) 모든 자산 피처에 더할 사용자 변수 (예: macro.csv:VIX:logdiff). 기본: 없음 (12개만)")
@@ -108,8 +112,17 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--encoder", choices=("mamba", "none"), default=d.encoder,
                    help="mamba: 피처 → Mamba hidden → Jump Model (GPU) / none: 피처 → Jump Model")
     g.add_argument("--model", choices=("jm", "sjm"), default=d.model)
-    g.add_argument("--discrete", action="store_true", help="이산형 Jump Model (기본: 연속형)")
-    g.add_argument("--jump-penalty", type=float, default=d.jump_penalty, help="(--no-dynamic) 고정 jump penalty")
+    g.add_argument("--discrete", "--no-cont", dest="discrete", action="store_true",
+                   help="이산형 Jump Model (기본: 연속형)")
+    g.add_argument("--jump-penalty", type=float, default=None,
+                   help=f"(--no-dynamic) 고정 jump penalty (기본 {d.jump_penalty:g}). 검증(기본)에서는 --jump-penalties 후보 중 고름")
+    g.add_argument("--max-feats", type=float,
+                   help="sjm 유효 피처 수 kappa^2 (기본: 피처 수의 절반, 최소 2). 고정 피처 수 ~ 피처 수 사이로 맞춤")
+    g.add_argument("--pin-features", "--pin-feature", dest="pin_features", nargs="+", action="extend", default=[],
+                   metavar="NAME", help="sjm 에서 재추정마다 꼭 남길 피처/계열 (--encoder none 에서만)")
+    g.add_argument("--centroid-distance", "--center-distance", dest="center_distance", action="store_true",
+                   help="assets/<자산>/regimes.csv 에 국면 중심점까지의 거리 dist_bull · dist_bear 와 학습창 백분위 "
+                        "dist_bull_pct · dist_bear_pct 추가 (run_pipeline.py 와 같음)")
     g.add_argument("--n-init", type=int, default=d.n_init)
     g.add_argument("--clip-mul", type=float, default=d.clip_mul)
     g.add_argument("--seed", type=int, default=d.seed)
@@ -143,7 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--valid-train-window", type=int, default=d.dynamic_train_window,
                    help="검증용 학습창 (거래일, 검증 구간 직전, 8년)")
     g.add_argument("--valid-months", type=int, default=d.dynamic_valid_months, help="검증 구간 (개월, 2년)")
-    g.add_argument("--min-train", type=int, default=d.min_train, help="최소 학습창 (거래일)")
+    g.add_argument("--min-train", "--min-window", dest="min_train", type=int, default=d.min_train,
+                   help="최소 학습창 (거래일)")
     g.add_argument("--refit-months", type=_int_list, default=list(d.refit_months), help="재추정 월 (분기)")
     g.add_argument("--oos-start", default=d.oos_start, help="첫 테스트 구간 시작")
     g.add_argument("--jump-penalties", type=_float_list, default=list(d.dynamic_jump_penalty),
@@ -196,8 +210,11 @@ def config_from_args(args: argparse.Namespace) -> DualRegimeConfig:
         asset_values=v["asset_values"], assets=assets, global_asset=v["global_asset"], start=v["start"],
         end=v["end"], feature_set=v["feature_set"], feature_return=v["feature_return"], warmup=v["warmup"],
         extra_features=list(v["extra_features"]), macro=tuple(v["macro"]), macro_file=v["macro_file"],
-        macro_assets=tuple(v["macro_assets"]), encoder=v["encoder"], model=v["model"], cont=not v["discrete"],
-        jump_penalty=v["jump_penalty"], n_init=v["n_init"], clip_mul=v["clip_mul"], seed=v["seed"],
+        macro_assets=tuple(v["macro_assets"]), remove_series=list(v["remove_series"]),
+        use_features=tuple(v["use_features"]), encoder=v["encoder"], model=v["model"], cont=not v["discrete"],
+        jump_penalty=DualRegimeConfig().jump_penalty if v["jump_penalty"] is None else v["jump_penalty"],
+        max_feats=v["max_feats"], pin_features=list(v["pin_features"]), center_distance=v["center_distance"],
+        n_init=v["n_init"], clip_mul=v["clip_mul"], seed=v["seed"],
         n_seeds=v["n_seeds"], seeds=tuple(v["seeds"] or ()), seed_mode=v["seed_mode"], best_k=v["best_k"],
         device=v["device"],
         mamba_seq_len=v["mamba_seq_len"], mamba_warmup_context=v["mamba_warmup_context"],
@@ -253,6 +270,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("유니버스 파일이 필요합니다")
     try:
         cfg = config_from_args(args)
+        if args.jump_penalty is not None and cfg.dynamic and not args.regimes_from:
+            logger.warning("--jump-penalty %g 는 --no-dynamic 에서만 쓰입니다. 지금은 검증으로 --jump-penalties %s 중에서 "
+                           "고릅니다 (고정하려면 --no-dynamic)", args.jump_penalty,
+                           ",".join(f"{x:g}" for x in cfg.dynamic_jump_penalty))
         result = run_dual_regime(cfg)
     except (ValueError, KeyError, FileNotFoundError) as e:
         logger.error("%s", e)

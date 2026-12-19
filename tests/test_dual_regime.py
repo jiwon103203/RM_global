@@ -701,3 +701,46 @@ def test_download_cboe_and_macro_offline():
     table = dl.download_macro(["VIX", "DXY", "PCR"], "2020-01-02", None, fetch=fetch)
     assert list(table.columns) == ["VIX", "DXY", "PCR"] and table.index[0] == idx[1]
     assert np.isnan(table.loc[idx[2], "DXY"]) and table.loc[idx[2], "PCR"] == 0.9
+
+
+# ---------------------------------------------------------------------------
+# jump-models-application 옵션 (extra 피처 · --remove-series · sjm · --pin-feature · --centroid-distance)
+# ---------------------------------------------------------------------------
+
+JM_APP_REMOVE = ["var", "ret-cumlog", "ret-sq", "ret-abs", "ret-simple", "ret-log", "vol-chg", "vol-ratio",
+                 "rms_60", "mad_60", "std_60", "DD", "ret_60"]
+
+
+def test_cli_jm_app_options(universe_csv, tmp_path):
+    out = tmp_path / "out"
+    args = [universe_csv, "--outdir", str(out), "--feature-set", "extra", "--model", "sjm", "--max-feats", "5",
+            "--pin-feature", "sortino_20", "--centroid-distance", "--no-cont", "--no-dynamic", "--jump-penalty", "30",
+            "--min-window", "250"]
+    for name in JM_APP_REMOVE:
+        args += ["--remove-series", name]
+    fast = [a for a in FAST_ARGS if a not in ("--discrete", "--min-train", "250")]
+    cfg = run_dual_regime.config_from_args(run_dual_regime.build_parser().parse_args(args + fast))
+    assert (cfg.model, cfg.max_feats, cfg.pin_features, cfg.center_distance, cfg.cont, cfg.min_train,
+            cfg.jump_penalty, cfg.dynamic) == ("sjm", 5.0, ["sortino_20"], True, False, 250, 30.0, False)
+    assert cfg.remove_series == JM_APP_REMOVE
+    assert run_dual_regime.main(args + fast) == 0
+    feats = pd.read_csv(out / "assets/LargeCap/features.csv", index_col=0)
+    assert list(feats.columns) == ["ret_5", "sortino_5", "ret_20", "sortino_20", "sortino_60", "std_5", "mad_5",
+                                   "rms_5", "std_20", "mad_20", "rms_20", "vol-log_5", "vol-log_20", "vol-log_60"]
+    reg = pd.read_csv(out / "assets/Gold/regimes.csv", index_col=0)
+    for c in ("dist_bull", "dist_bear", "dist_bull_pct", "dist_bear_pct"):
+        assert c in reg.columns and reg[c].notna().all()
+    assert reg["dist_bear_pct"].between(0, 100).all()
+    run = json.load(open(out / "run_config.json"))
+    assert run["jump_penalty"] == 30.0 and run["dynamic"] is False and not (out / "jump_penalties.csv").exists()
+
+
+def test_combine_seeds_averages_centroid_distances():
+    idx = pd.bdate_range("2020-01-01", periods=3)
+    t0 = pd.DataFrame({"prob_0": [0.9, 0.2, 0.8], "prob_1": [0.1, 0.8, 0.2], "refit_date": idx[0],
+                       "dist_bull": [1.0, 2.0, 3.0], "dist_bull_pct": [10.0, 50.0, 90.0]}, index=idx)
+    t1 = t0.assign(dist_bull=[3.0, 4.0, 5.0], dist_bull_pct=[30.0, 70.0, 100.0])
+    c = combine_seeds({0: t0, 1: t1}, 0.7)
+    np.testing.assert_allclose(c["dist_bull"], [2.0, 3.0, 4.0])
+    np.testing.assert_allclose(c["dist_bull_pct"], [20.0, 60.0, 95.0])
+    np.testing.assert_array_equal(combine_seeds({0: t0}, 0.7)["dist_bull"], t0["dist_bull"])

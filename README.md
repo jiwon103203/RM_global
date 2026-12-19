@@ -248,6 +248,14 @@ python run_dual_regime.py universe.csv --encoder none                    # Mamba
 python run_dual_regime.py universe.csv --regimes-from out_dual --out out_dual_tau21 --smoothing-window 21   # 학습 없이 Step 3 만 다시
 ```
 
+jump-models-application 과 같은 변수 · sjm · centroid-distance 로 돌리려면 그 옵션을 그대로 줍니다 (`--encoder none`). dual-regime 은 기본으로 λ 를 검증으로 고르므로 `--jump-penalty 30` 을 고정하려면 `--no-dynamic` 이 필요합니다. 중심점 거리는 `assets/<자산>/regimes.csv` 에 들어갑니다.
+
+```bash
+python run_dual_regime.py universe.csv --encoder none --feature-set extra --model sjm --max-feats 5 \
+    --pin-feature sortino_20 --centroid-distance --no-cont --no-dynamic --jump-penalty 30 \
+    --remove-series var ret-cumlog ret-sq ret-abs ret-simple ret-log vol-chg vol-ratio rms_60 mad_60 std_60 DD ret_60
+```
+
 ### 논문과의 대응
 
 | 논문 | 이 구현 (기본값) |
@@ -290,9 +298,9 @@ python run_dual_regime.py universe.csv --regimes-from out_dual --out out_dual_ta
 | 단계 | 옵션 (기본값) |
 |---|---|
 | 데이터 | `--asset-col ASSET=COL`, `--date-col`, `--rf-col`, `--rf-unit annual_pct`, `--rf-const`, `--asset-values level\|return`, `--assets` (10개), `--global-asset LargeCap`, `--start/--end` |
-| 피처 | `--feature-set minimalist`, `--feature-return excess\|total`, `--warmup 63`, `--extra-features 파일:열:변환`, `--macro NAME[=열][:변환]` (선택, [글로벌 매크로 변수](#글로벌-매크로-변수---macro)), `--macro-file`, `--macro-assets` (기본: 모든 자산), `--list-macro` |
-| 국면 모델 | `--encoder mamba\|none`, `--device auto`, `--mamba-*` (`run_pipeline.py` 와 같음), `--model jm\|sjm`, `--discrete`, `--n-init 10`, `--clip-mul 3`, `--seed 0`, `--n-seeds 1`, `--seeds`, `--seed-mode ensemble\|best`, `--best-k 1` |
-| 롤링 · 검증 | `--train-window 2520`, `--valid-train-window 2016`, `--valid-months 24`, `--min-train 500`, `--refit-months 1,4,7,10`, `--oos-start 2000-01-01`, `--jump-penalties 10,…,100`, `--dynamic-lr`, `--dynamic-metric sharpe`, `--no-dynamic` (+ `--jump-penalty 50` 고정) |
+| 피처 | `--feature-set minimalist`, `--feature-return excess\|total`, `--remove-series`, `--use-features`, `--warmup 63`, `--extra-features 파일:열:변환`, `--macro NAME[=열][:변환]` (선택, [글로벌 매크로 변수](#글로벌-매크로-변수---macro)), `--macro-file`, `--macro-assets` (기본: 모든 자산), `--list-macro` |
+| 국면 모델 | `--encoder mamba\|none`, `--device auto`, `--mamba-*` (`run_pipeline.py` 와 같음), `--model jm\|sjm`, `--max-feats`, `--pin-features` (`--encoder none`), `--centroid-distance`, `--discrete` (`--no-cont`), `--n-init 10`, `--clip-mul 3`, `--seed 0`, `--n-seeds 1`, `--seeds`, `--seed-mode ensemble\|best`, `--best-k 1` |
+| 롤링 · 검증 | `--train-window 2520`, `--valid-train-window 2016`, `--valid-months 24`, `--min-train 500` (`--min-window`), `--refit-months 1,4,7,10`, `--oos-start 2000-01-01`, `--jump-penalties 10,…,100`, `--dynamic-lr`, `--dynamic-metric sharpe`, `--no-dynamic` (+ `--jump-penalty 50` 고정) |
 | 자산 선택 | `--switch-threshold 0.7` (`none` = argmax), `--selection-threshold 0.7`, `--smoothing-window 63`, `--no-reference-labels` |
 | 포트폴리오 | `--cost-bps 10`, `--delay 1`, `--growth-basket`, `--defensive-basket`, `--benchmark-weights ASSET=W …`, `--tc-grid 0,5,10,20,50`, `--split-date 2013-01-01` |
 | 실행 | `--asset-workers 1`, `--asset-devices cuda:0,cuda:1`, `--regimes-from DIR`, `--no-plots`, `-v/-q`, `--out out_dual` |
