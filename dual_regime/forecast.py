@@ -86,8 +86,8 @@ def forecast_asset(cfg: DualRegimeConfig, asset: str, data: pd.DataFrame, seed: 
                          jump_penalty=acfg.jump_penalty, max_feats=acfg.max_feats, pinned=pinned or None,
                          train_window=acfg.train_window, min_train=acfg.min_train, refit_months=acfg.refit_months,
                          start=acfg.oos_start, clip_mul=acfg.clip_mul, grid_size=acfg.grid_size, n_init=acfg.n_init,
-                         random_state=acfg.seed, encoder=encoder, tuner=tuner,
-                         reference_labels=cfg.reference_labels)
+                         random_state=acfg.seed, encoder=encoder, center_distance=acfg.center_distance,
+                         tuner=tuner, reference_labels=cfg.reference_labels)
     tag = {"asset": asset, "seed": seed}
     return {
         **tag,
@@ -141,6 +141,10 @@ def combine_seeds(tables: Dict[int, pd.DataFrame], threshold: Optional[float], n
         out[c] = P[:, k]
     out["raw_regime"] = P.argmax(axis=1)
     out["refit_date"] = tables[seeds[0]].loc[idx, "refit_date"]
+    dist_cols = [c for c in tables[seeds[0]].columns if c.startswith("dist_")]
+    for c in dist_cols:  # --centroid-distance: (고른) 시드의 중심점 거리 · 백분위 평균 (시드 하나면 그대로)
+        if all(c in t.columns for t in tables.values()):
+            out[c] = (W * np.column_stack([tables[s].loc[idx, c].to_numpy(dtype=float) for s in seeds])).sum(axis=1)
     if picked is not None:
         out["selected_seeds"] = picked
     if all("ref_regime" in t.columns for t in tables.values()):

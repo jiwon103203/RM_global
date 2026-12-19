@@ -6,7 +6,8 @@ E2E 스크립트(``scripts/e2e_backtest.py``)의 Mamba 입력으로 쓴다.
     feature_set: None     기존 동작. input_dim 3/4 → CSV 의 dd_10, sortino_20, sortino_60[, dollar_index]
     feature_set: paper    DD-log_10, sortino_20, sortino_60                                    (3개)
     feature_set: example  ret · DD-log · sortino × 5·20·60                                    (9개)
-    feature_set: extra    ret · sortino · DD · std · var · mad · rms · vol-log · vol-chg × 5·20·60 (27개)
+    feature_set: extra    jump-models-application 의 extra 세트 (35개: ret · sortino · ret-simple/log/abs/sq/cumlog ·
+                          std · var · mad · rms · vol-log · vol-chg · vol-ratio · DD, regime_jm.features.extra_features)
     feature_set: none     내장 피처 없음 (extra_feature_cols 만 사용)
 
 피처는 ``feature_return_col`` (기본 ``returns``) 열로 계산하고, CSV 의 기존 열과 겹치지 않도록

@@ -121,7 +121,7 @@ def prepare_features(cfg: PipelineConfig):
     data = prepare_inputs(cfg.input, date_col=cfg.date_col, close_col=cfg.close_col, rf_col=cfg.rf_col,
                           rf_unit=cfg.rf_unit, rf_const=cfg.rf_const, benchmark=cfg.relative_benchmark,
                           bench_date_col=cfg.bench_date_col, bench_close_col=cfg.bench_close_col,
-                          start=cfg.start, end=cfg.end)
+                          start=cfg.start, end=cfg.end, rf_lag=cfg.rf_lag)
     signal_col = resolve_signal_return(data, cfg.signal_ret)
     extra = load_extra_features(cfg.extra_features, cfg.input, data.index, cfg.date_col)
     if cfg.macro:
@@ -1195,7 +1195,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("input", nargs="?", help="입력 파일 (날짜·종가·무위험금리; csv/xlsx)")
     p.add_argument("--input", dest="input_opt", help="입력 파일 (위치 인자 대신)")
-    p.add_argument("--out", "--out-dir", dest="out_dir", default=d.out_dir, help="출력 폴더")
+    p.add_argument("--out", "--out-dir", "--outdir", dest="out_dir", default=d.out_dir, help="출력 폴더")
 
     g = p.add_argument_group("데이터")
     g.add_argument("--date-col", help="날짜 열 (기본: 자동 인식)")
@@ -1203,11 +1203,14 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--rf-col", help="무위험금리 열 (기본: 자동 인식)")
     g.add_argument("--rf-unit", choices=RF_UNITS, default=d.rf_unit, help="무위험금리 단위")
     g.add_argument("--rf-const", type=float, help="파일 대신 쓸 상수 무위험금리 (rf-unit 단위)")
+    g.add_argument("--rf-lag", type=int, choices=(0, 1), default=d.rf_lag,
+                   help="t일 초과수익률 · 현금 수익률에 쓸 무위험금리 시점: 1 = t-1일 금리, "
+                        "0 = t일 금리 (jump-models-application 과 같은 초과수익률)")
     g.add_argument("--relative-benchmark", metavar="PATH", help="벤치마크(예: 코스피) 파일 → rel_ret 생성")
     g.add_argument("--bench-date-col", help="벤치마크 날짜 열")
     g.add_argument("--bench-close-col", help="벤치마크 종가 열")
-    g.add_argument("--start", help="데이터 사용 시작일")
-    g.add_argument("--end", help="데이터 사용 종료일")
+    g.add_argument("--start", "--start-date", dest="start", help="데이터 사용 시작일")
+    g.add_argument("--end", "--end-date", dest="end", help="데이터 사용 종료일")
     g.add_argument("--signal-ret", choices=("auto", "absolute", "relative"), default=d.signal_ret,
                    help="모델이 학습할 수익률 (auto: 벤치마크가 있으면 rel_ret)")
     g.add_argument("--backtest-ret", choices=("absolute", "relative"), default=d.backtest_ret,
@@ -1232,18 +1235,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("모델")
     g.add_argument("--model", choices=("jm", "sjm"), default=d.model)
-    g.add_argument("--discrete", action="store_true", help="이산형 모델 (기본: 연속형 cont=True)")
-    g.add_argument("--n-states", type=int, default=d.n_states)
+    g.add_argument("--discrete", "--no-cont", dest="discrete", action="store_true",
+                   help="이산형 모델 (기본: 연속형 cont=True)")
+    g.add_argument("--n-states", "--n-components", dest="n_states", type=int, default=d.n_states)
     g.add_argument("--jump-penalty", type=float, default=d.jump_penalty)
-    g.add_argument("--max-feats", type=float, help="sjm 유효 피처 수 (기본: 피처 수의 1/3, 최소 2)")
-    g.add_argument("--pin-features", nargs="+", action="extend", default=[], metavar="NAME",
-                   help="sjm 에서 꼭 남길 피처/계열")
+    g.add_argument("--max-feats", type=float,
+                   help="sjm 유효 피처 수 kappa^2 (기본: 피처 수의 절반, 최소 2). 고정 피처 수 ~ 피처 수 사이로 맞춤")
+    g.add_argument("--pin-features", "--pin-feature", dest="pin_features", nargs="+", action="extend", default=[],
+                   metavar="NAME", help="sjm 에서 재추정마다 꼭 남길 피처/계열 (여러 번 · 여러 개 가능)")
     g.add_argument("--grid-size", type=float, default=d.grid_size, help="연속형 모델 확률 격자 크기")
     g.add_argument("--n-init", type=int, default=d.n_init, help="모델 초기값 개수")
     g.add_argument("--clip-mul", type=float, default=d.clip_mul, help="학습창 기준 클리핑 σ 배수")
-    g.add_argument("--center-distance", action="store_true",
-                   help="regimes.csv 에 날짜별 상태 중심점과의 거리 dist_0.. 를 추가 (표준화 · sjm 가중 공간)")
-    g.add_argument("--seed", type=int, default=d.seed)
+    g.add_argument("--centroid-distance", "--center-distance", dest="center_distance", action="store_true",
+                   help="regimes.csv 에 날짜별 국면 중심점까지의 거리(dist_bull · dist_bear)와, 그 거리가 해당 재추정 "
+                        "학습창의 거리 분포에서 몇 백분위인지(dist_bull_pct · dist_bear_pct, 0~100) 열을 추가. "
+                        "모델이 군집하는 표준화(sjm 이면 가중, mamba 면 hidden) 공간의 유클리드 거리")
+    g.add_argument("--seed", "--random-state", dest="seed", type=int, default=d.seed)
 
     g = p.add_argument_group("여러 시드")
     g.add_argument("--n-seeds", type=int, default=d.n_seeds, help="시드 개수 (--seed, --seed+1, ...)")
@@ -1320,13 +1327,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="검증 구간에서 최대화할 0/1 전략 지표 (information_ratio 는 --backtest-ret relative)")
 
     g = p.add_argument_group("롤링 재추정")
-    g.add_argument("--train-window", type=int, default=d.train_window, help="최대 학습창 (거래일)")
-    g.add_argument("--min-train", type=int, default=d.min_train, help="최소 학습창 (거래일)")
+    g.add_argument("--train-window", "--window", dest="train_window", type=int, default=d.train_window,
+                   help="최대 학습창 (거래일)")
+    g.add_argument("--min-train", "--min-window", dest="min_train", type=int, default=d.min_train,
+                   help="최소 학습창 (거래일). 이전 행이 이보다 적은 재추정 시점은 건너뜀")
     g.add_argument("--refit-months", type=_int_list, default=list(d.refit_months), help="재추정 월 (콤마)")
-    g.add_argument("--oos-start", help="이 날짜 이후 재추정부터 백테스트")
+    g.add_argument("--oos-start", "--refit-start", dest="oos_start", help="이 날짜 이후 재추정부터 백테스트")
 
     g = p.add_argument_group("백테스트")
-    g.add_argument("--delay", type=int, default=d.delay, help="신호 → 체결 지연 (거래일)")
+    g.add_argument("--delay", type=int, default=d.delay,
+                   help="신호 → 체결 지연 (거래일). t일 신호를 t+delay 일 수익률부터 적용 "
+                        "(jump-models-application 의 --delay d 는 여기의 d+1)")
     g.add_argument("--delays", type=_int_list, default=list(d.delays), help="로버스트니스 표의 지연값 (콤마)")
     g.add_argument("--min-cash", type=float, default=d.min_cash, help="bull 일 때 현금 비중")
     g.add_argument("--max-cash", type=float, default=d.max_cash, help="bear 일 때 현금 비중")
@@ -1344,7 +1355,7 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("해석 / 실행")
     g.add_argument("--top-k", type=int, default=d.top_k, help="유사 에피소드 개수")
     g.add_argument("--inference", action="store_true", help="현재 반기만 추론 (백테스트 없음)")
-    g.add_argument("--no-plots", action="store_true", help="png 저장 안 함")
+    g.add_argument("--no-plots", "--no-plot", dest="no_plots", action="store_true", help="png 저장 안 함")
     g.add_argument("--summary-file", metavar="PATH",
                    help="실행이 끝날 때마다 성과 요약을 이 txt 파일에 이어 쓴다 (여러 옵션 일괄 실행용)")
     g.add_argument("-v", "--verbose", action="store_true")

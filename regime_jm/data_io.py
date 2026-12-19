@@ -5,7 +5,7 @@
     close       자산 종가
     asset_ret   자산 단순수익률            close_t / close_{t-1} - 1
     rf          원본 무위험금리 (입력 단위 그대로)
-    rf_ret      t일 현금 수익률            t-1일에 적용되던 일간 무위험금리
+    rf_ret      t일 현금 수익률            t-1일에 적용되던 일간 무위험금리 (``rf_lag=0`` 이면 t일 금리)
     ret         초과수익률                 asset_ret - rf_ret
     bench_close, bench_ret, rel_ret        (--relative-benchmark 사용 시) rel_ret = asset_ret - bench_ret
 """
@@ -23,7 +23,9 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 ENCODINGS = ("utf-8-sig", "cp949", "euc-kr")  # utf-8-sig 는 BOM 없는 utf-8 도 읽는다
-RF_UNITS = ("annual_pct", "annual", "daily_pct", "daily")
+RF_UNITS = ("annual_pct", "annual", "daily_pct", "daily", "annual_percent", "annual_decimal")
+# jump-models-application 의 --rf-unit 이름 → 이 저장소의 이름
+RF_UNIT_ALIASES = {"annual_percent": "annual_pct", "annual_decimal": "annual"}
 PERIODS_PER_YEAR = 252
 
 # 정규화된(소문자, 공백/기호 제거) 열 이름 후보. 앞에 있을수록 우선.
@@ -186,6 +188,7 @@ def load_market_data(path: str, date_col: Optional[str] = None, close_col: Optio
 
 def rf_to_daily(rf: pd.Series, unit: str = "annual_pct", periods_per_year: int = PERIODS_PER_YEAR) -> pd.Series:
     """무위험금리를 일간 수익률로 바꾼다. 기본은 연율 % (3.5 → 3.5/100/252)."""
+    unit = RF_UNIT_ALIASES.get(unit, unit)
     if unit == "annual_pct":
         return rf / 100.0 / periods_per_year
     if unit == "annual":
@@ -236,11 +239,15 @@ def resolve_signal_return(df: pd.DataFrame, mode: str = "auto") -> str:
 def prepare_inputs(path: str, *, date_col: Optional[str] = None, close_col: Optional[str] = None,
                    rf_col: Optional[str] = None, rf_unit: str = "annual_pct", rf_const: Optional[float] = None,
                    benchmark: Optional[str] = None, bench_date_col: Optional[str] = None,
-                   bench_close_col: Optional[str] = None, start=None, end=None) -> pd.DataFrame:
+                   bench_close_col: Optional[str] = None, start=None, end=None, rf_lag: int = 1) -> pd.DataFrame:
     """입력 파일 → 정제된 수익률 DataFrame (모듈 docstring 참고).
 
     ``rf_const`` (rf_unit 단위의 상수)를 주면 파일의 무위험금리 열 대신 사용한다.
+    ``rf_lag`` 는 t일 수익률에서 뺄 무위험금리의 시점이다: 1 (기본) 이면 t-1일 금리 (t-1일 종가에 산 현금이 t일까지
+    받는 이자), 0 이면 t일 금리 (jump-models-application 의 ``excess_ret = ret - rf`` 와 같음).
     """
+    if rf_lag not in (0, 1):
+        raise ValueError(f"rf_lag 는 0 또는 1 이어야 합니다 (got {rf_lag!r})")
     use_file_rf = rf_const is None
     df = load_market_data(path, date_col=date_col, close_col=close_col,
                           rf_col=rf_col if use_file_rf else "none", require_rf=use_file_rf)
@@ -260,8 +267,8 @@ def prepare_inputs(path: str, *, date_col: Optional[str] = None, close_col: Opti
     out["asset_ret"] = df["close"].pct_change()
     out["rf"] = df["rf"]
     rf_daily = rf_to_daily(df["rf"], rf_unit)
-    # t일 수익률에는 t-1일 종가 시점에 적용되던 금리를 쓴다 (첫 행은 당일 금리로 채움)
-    out["rf_ret"] = rf_daily.shift(1).fillna(rf_daily).fillna(0.0)
+    # t일 수익률에는 t-1일 종가 시점에 적용되던 금리를 쓴다 (첫 행은 당일 금리로 채움). rf_lag=0 이면 t일 금리
+    out["rf_ret"] = (rf_daily.shift(1).fillna(rf_daily) if rf_lag else rf_daily).fillna(0.0)
     out["ret"] = out["asset_ret"] - out["rf_ret"]
     if benchmark:
         out["bench_close"] = df["bench_close"]

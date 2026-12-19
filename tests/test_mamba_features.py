@@ -56,7 +56,7 @@ def test_legacy_mode_is_unchanged():
         get_feature_columns(make_config(input_dim=9))
 
 
-@pytest.mark.parametrize("feature_set, n_feats", [("paper", 3), ("example", 9), ("extra", 27)])
+@pytest.mark.parametrize("feature_set, n_feats", [("paper", 3), ("example", 9), ("extra", 35)])
 def test_feature_sets_set_columns_and_input_dim(feature_set, n_feats):
     data = make_data()
     cfg = make_config(feature_set=feature_set)
