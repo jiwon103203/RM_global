@@ -744,3 +744,27 @@ def test_combine_seeds_averages_centroid_distances():
     np.testing.assert_allclose(c["dist_bull"], [2.0, 3.0, 4.0])
     np.testing.assert_allclose(c["dist_bull_pct"], [20.0, 60.0, 95.0])
     np.testing.assert_array_equal(combine_seeds({0: t0}, 0.7)["dist_bull"], t0["dist_bull"])
+
+
+def test_download_rf_sources(tmp_path):
+    """--rf-series: FRED 웹에서 받은 CSV 파일 · yahoo:티커 · FRED 실패 시 안내. 네트워크 없음."""
+    dl = _download_module()
+    path = tmp_path / "DTB3.csv"
+    path.write_text("observation_date,DTB3\n2020-01-01,.\n2020-01-02,1.52\n2020-01-03,1.50\n")
+    rf = dl.load_rf(str(path))
+    assert list(rf.index) == [pd.Timestamp("2020-01-02"), pd.Timestamp("2020-01-03")] and list(rf) == [1.52, 1.50]
+    idx = pd.bdate_range("2020-01-01", periods=3)
+    calls = []
+
+    def yahoo(tickers, start, end):
+        calls.append((tuple(tickers), start, end))
+        return pd.DataFrame({tickers[0]: [1.5, np.nan, 1.6]}, index=idx)
+
+    rf = dl.load_rf("yahoo:^IRX", "2020-01-01", None, fetch={"yahoo": yahoo})
+    assert calls == [(("^IRX",), "2020-01-01", None)] and list(rf) == [1.5, 1.6] and rf.name == "^IRX"
+
+    def blocked(series):
+        raise dl.FredError(f"FRED 에서 {series} 를 받지 못했습니다 (HTTP Error 403: Forbidden)")
+
+    with pytest.raises(SystemExit, match="yahoo:\\^IRX"):
+        dl.load_rf("DTB3", fetch={"fred": blocked})

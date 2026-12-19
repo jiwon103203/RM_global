@@ -29,6 +29,12 @@ Gold 는 LBMA 현물 가격(금은 현금흐름이 없어 가격 = 총수익) �
     python scripts/download_dual_regime_data.py --macro-only --macro all --macro-out macro.csv
     python run_dual_regime.py universe.csv --macro DXY VIX T10Y2Y CREDIT --macro-file macro.csv
 
+무위험금리는 기본으로 FRED DTB3 를 받는다. FRED 가 막혀 있으면 (HTTP 403) 다음 중 하나를 ``--rf-series`` 로 준다::
+
+    --rf-series DTB3.csv        브라우저로 https://fred.stlouisfed.org/series/DTB3 의 Download → CSV 로 받아 올린 파일
+                                (첫 열 날짜, 마지막 열 금리 연율 %, 휴일 '.' 또는 빈 칸)
+    --rf-series 'yahoo:^IRX'    Yahoo Finance 13주 T-bill 할인율 (연율 %, DTB3 와 거의 같은 값)
+
 소스: FRED (fredgraph.csv), Yahoo Finance (yfinance), Cboe 풋/콜 비율 아카이브 (1995-09 ~ 2019-10-04 까지만 무료로
 제공되므로 그 뒤까지 쓰려면 다른 데이터의 열을 PCR 이름으로 넣거나 ``--macro PCR=열`` 로 지정한다).
 
@@ -46,6 +52,7 @@ import argparse
 import io
 import os
 import sys
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -163,13 +170,50 @@ def asset_level(close: pd.DataFrame, segments: Sequence[Segment], rf: pd.Series)
     return pd.concat([pd.Series([100.0], index=[base]), 100.0 * (1.0 + ret).cumprod()])
 
 
-def download_fred(series: str = "DTB3") -> pd.Series:
-    with urllib.request.urlopen(FRED_URL.format(series=series), timeout=60) as r:
-        raw = r.read().decode("utf-8")
-    df = pd.read_csv(io.StringIO(raw))
-    s = pd.to_numeric(df.iloc[:, 1], errors="coerce")  # 휴일은 '.'
+class FredError(RuntimeError):
+    """FRED 에서 시리즈를 받지 못함 (예: HTTP 403 — FRED 가 이 환경의 요청을 거부)."""
+
+
+def _fred_table(df: pd.DataFrame, name: str) -> pd.Series:
+    """FRED CSV 표 (첫 열 날짜, 마지막 열 값, 휴일은 '.' 또는 빈 칸) → 날짜별 값."""
+    s = pd.to_numeric(df.iloc[:, -1], errors="coerce")
     s.index = pd.to_datetime(df.iloc[:, 0])
-    return s.rename(series)
+    return s.rename(name)
+
+
+def download_fred(series: str = "DTB3") -> pd.Series:
+    url = FRED_URL.format(series=series)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            raw = r.read().decode("utf-8")
+    except (urllib.error.HTTPError, urllib.error.URLError) as e:
+        raise FredError(f"FRED 에서 {series} 를 받지 못했습니다 ({e}; {url})") from e
+    return _fred_table(pd.read_csv(io.StringIO(raw)), series)
+
+
+def load_rf(spec: str, start: Optional[str] = None, end: Optional[str] = None,
+            fetch: Optional[Dict[str, object]] = None) -> pd.Series:
+    """--rf-series → 날짜별 무위험금리 (연율 %).
+
+    파일 경로 (csv · xlsx)        첫 열 날짜, 마지막 열 금리 (FRED 웹에서 받은 DTB3.csv 그대로)
+    yahoo:TICKER (예: yahoo:^IRX) Yahoo Finance 종가 (^IRX = 13주 T-bill 할인율, 연율 %)
+    그 밖                         FRED 시리즈 이름 (기본 DTB3)
+    """
+    fetch = {"fred": download_fred, "yahoo": download_prices, **(fetch or {})}
+    spec = str(spec).strip()
+    if os.path.isfile(spec):
+        df = pd.read_excel(spec) if spec.lower().endswith((".xlsx", ".xls")) else pd.read_csv(spec)
+        return _fred_table(df, os.path.splitext(os.path.basename(spec))[0]).dropna().sort_index()
+    if spec.lower().startswith("yahoo:"):
+        ticker = spec.split(":", 1)[1]
+        return fetch["yahoo"]([ticker], start, end)[ticker].dropna().rename(ticker)
+    try:
+        return fetch["fred"](spec)
+    except FredError as e:
+        raise SystemExit(f"{e}\n무위험금리를 다른 곳에서 받으려면 --rf-series 로 다음 중 하나를 주세요:\n"
+                         f"  --rf-series DTB3.csv      브라우저로 https://fred.stlouisfed.org/series/{spec} 에서 "
+                         "Download → CSV 로 받아 올린 파일\n"
+                         "  --rf-series 'yahoo:^IRX'  Yahoo Finance 13주 T-bill 할인율 (연율 %, DTB3 와 거의 같음)") from e
 
 
 def _fetch_text(url: str) -> str:
@@ -260,8 +304,8 @@ def build_universe(specs: Dict[str, str], start: Optional[str], end: Optional[st
                    rf_series: str = "DTB3") -> pd.DataFrame:
     parsed = {a: parse_spec(s) for a, s in specs.items()}
     tickers = sorted({t for segs in parsed.values() for seg in segs for t, _ in seg.parts})
+    rf = load_rf(rf_series, start, end)  # 금리 먼저 (FRED 가 막혔으면 가격을 받기 전에 멈춤)
     close = download_prices(tickers, start, end)
-    rf = download_fred(rf_series)
     rf_close = rf.reindex(rf.index.union(close.index)).ffill().reindex(close.index)
     out = pd.DataFrame({a: asset_level(close, segs, rf_close) for a, segs in parsed.items()})
     out["RiskFree"] = rf.reindex(rf.index.union(out.index)).ffill().reindex(out.index)
@@ -278,7 +322,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="자산별 티커 덮어쓰기 (티커 또는 T1*w1+T2*w2)")
     p.add_argument("--start", default="1989-01-01", help="받을 시작일 (warmup · 학습창 포함)")
     p.add_argument("--end", default=None)
-    p.add_argument("--rf-series", default="DTB3", help="FRED 무위험금리 시리즈 (연율 %%)")
+    p.add_argument("--rf-series", default="DTB3",
+                   help="무위험금리 (연율 %%): FRED 시리즈 이름, 파일 경로 (FRED 웹에서 받은 DTB3.csv), "
+                        "또는 yahoo:티커 (예: 'yahoo:^IRX')")
     p.add_argument("--out", default="universe.csv")
     p.add_argument("--macro", nargs="+", default=[], metavar="NAMES",
                    help="함께 받을 글로벌 매크로 변수 (콤마 · 공백, all = 카탈로그 전부; run_dual_regime.py --list-macro)")
@@ -322,6 +368,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     common = max(first.values())
     late = [c for c, d in first.items() if d == common]
     print(f"모든 열이 있는 날: {common.date()} ({', '.join(late)}) — run_dual_regime.py 는 이 날부터 쓴다")
+    rf = table["RiskFree"].dropna()
+    print(f"RiskFree (연율 %): 최소 {rf.min():.2f} · 중앙값 {rf.median():.2f} · 최대 {rf.max():.2f}")
     return 0
 
 

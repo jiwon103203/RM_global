@@ -282,6 +282,8 @@ python run_dual_regime.py universe.csv --encoder none --feature-set extra --mode
 
 논문 표본(1990~, 첫 테스트 2000-01)을 그대로 쓰려면 Bloomberg 지수가 필요합니다. 없을 때 `scripts/download_dual_regime_data.py` 가 Yahoo Finance 수정주가와 FRED DTB3 로 대체 파일을 만듭니다.
 
+FRED 가 요청을 거부하면 (`HTTP Error 403: Forbidden`, Colab 등에서 생김) 무위험금리만 다른 곳에서 받습니다: 브라우저로 [DTB3](https://fred.stlouisfed.org/series/DTB3) 를 Download → CSV 로 받아 `--rf-series DTB3.csv`, 또는 Yahoo Finance 13주 T-bill 할인율 `--rf-series 'yahoo:^IRX'`.
+
 논문(Exhibit 21)의 수익률 기준은 8개 자산이 총수익(TR) 지수, Commodity 가 초과수익(ER, 담보 T-bill 이자 제외) 지수 DBLCDBCE, Gold 가 LBMA 현물 가격(금은 현금흐름이 없어 가격 = 총수익)입니다. 스크립트는 수정주가(배당 · 분배금 재투자)로 같은 기준을 맞추고, 배당이 빠진 가격 지수(^MID, ^RUT 등)는 쓰지 않습니다.
 
 - `--preset long` (기본): ^SP500TR, IJH, IWM, VEURX·VPACX 혼합(EAFE), VUSTX, VWEHX, VWESX, FRESX, Commodity = `^TRCCRB>DBC-RF`, GC=F.
